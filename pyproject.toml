@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fillip-content-mcp"
+version = "0.1.0"
+description = "Fillip AI Blog Manager MCP — research, generate, validate and publish SEO blogs"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+    "anthropic>=2.0.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.2.0",
+    "cryptography>=42.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+fillip-blog-mcp = "fillip_content.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"

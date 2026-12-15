@@ -1,0 +1,18 @@
+services:
+  fillip-blog-mcp:
+    build: .
+    image: fillip-blog-mcp:0.1
+    env_file:
+      - .env
+    environment:
+      CMS_MODE: ${CMS_MODE:-mock}
+      MCP_TRANSPORT: ${MCP_TRANSPORT:-stdio}
+      MCP_HOST: ${MCP_HOST:-0.0.0.0}
+      MOCK_CMS_PATH: /app/data/mock_cms.json
+    stdin_open: true
+    tty: false
+    volumes:
+      - ./data:/app/data
+    # Only needed when MCP_TRANSPORT=streamable-http.
+    ports:
+      - "8000:8000"

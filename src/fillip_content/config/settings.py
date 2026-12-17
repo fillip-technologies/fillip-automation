@@ -144,6 +144,7 @@ class Settings(BaseSettings):
     # App
     default_language: str = "en"
     log_level: str = "INFO"
+    log_format: Literal["text", "json"] = "text"
     mcp_transport: Literal["stdio", "streamable-http"] = "stdio"
     mcp_host: str = "127.0.0.1"
     mcp_port: int = Field(default=8000, ge=1, le=65535)
@@ -202,7 +203,7 @@ class Settings(BaseSettings):
     def _strip_strings(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
 
-    @field_validator("app_env", "ai_provider", mode="before")
+    @field_validator("app_env", "ai_provider", "log_format", mode="before")
     @classmethod
     def _lowercase_choice(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value

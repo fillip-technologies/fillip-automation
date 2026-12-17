@@ -12,7 +12,9 @@ from fillip_content.ai.base import AIProvider
 from fillip_content.ai.prompts import social as social_prompt
 from fillip_content.config.settings import Settings
 from fillip_content.errors import (
+    ConfigurationRequiredError,
     ContentValidationError,
+    FillipError,
     SocialAuthError,
     SocialError,
     SocialRequestError,
@@ -22,6 +24,7 @@ from fillip_content.integrations.social.base import (
     SocialPlatformClient,
     build_social_client,
 )
+from fillip_content.integrations.social.callback_server import CallbackServer
 from fillip_content.integrations.social.limits import (
     PLATFORMS,
     compose_description,
@@ -80,8 +83,9 @@ class SocialService:
         self.cms = cms
         self._ai_factory = ai_factory
         self._clients: dict[str, SocialPlatformClient] = dict(clients or {})
+        self._callbacks: dict[str, CallbackServer] = {}
 
-    # ----------------------------------------------------------------- clients
+    # ---------------------------------------------------------------- clients
 
     def _client(self, platform: SocialPlatform) -> SocialPlatformClient:
         if platform not in PLATFORMS:
@@ -124,14 +128,6 @@ class SocialService:
         state = secrets.token_urlsafe(24)
         verifier, challenge = client.pkce_pair(state)
 
-        # Start the callback server to automatically capture the OAuth response
-        from fillip_content.integrations.social.callback_server import CallbackServer
-
-        callback = CallbackServer(self.settings, redirect_uri, ttl_seconds=self.settings.social_state_ttl_seconds)
-        state_obj = callback.start()
-
-        # Save the state with the code_verifier in extra
-        # The callback server will capture the code and store it in the store later
         expires_at = await self.store.save_state(
             state,
             platform=platform,
@@ -140,12 +136,21 @@ class SocialService:
             ttl_seconds=self.settings.social_state_ttl_seconds,
             extra={"code_verifier": verifier} if verifier else None,
         )
-
-        # Store reference to callback server for later use
-        # We'll capture the code after the user authorizes
-        # For now, we just return the URL and let the user complete manually
-        # The callback server is running in the background
-
+        instructions = (
+            "Open the authorization_url and approve access. If the local callback "
+            "listener is active the code is captured automatically and you only "
+            "need to call complete_social_connection with this platform and state. "
+            "Otherwise paste the code returned by the redirect into "
+            "complete_social_connection together with this state."
+        )
+        if self.settings.social_mode == "live":
+            unavailable = await self._ensure_callback_server(redirect_uri)
+            if unavailable:
+                instructions = (
+                    "Open the authorization_url and approve access, then call "
+                    "complete_social_connection with the returned code and this "
+                    "state. " + unavailable
+                )
         return SocialConnectionStart(
             platform=platform,
             authorization_url=client.authorization_url(
@@ -157,15 +162,52 @@ class SocialService:
             state=state,
             redirect_uri=redirect_uri,
             expires_at=expires_at,
-            # Include callback info for reference
-            # The actual code capture happens when the callback server receives the redirect
+            instructions=instructions,
         )
+
+    async def _ensure_callback_server(self, redirect_uri: str) -> str:
+        """Start a local listener once per redirect URI. Returns a warning or ''."""
+        existing = self._callbacks.get(redirect_uri)
+        if existing is not None and existing.running:
+            return ""
+        callback = CallbackServer(
+            self.settings,
+            redirect_uri,
+            ttl_seconds=self.settings.social_state_ttl_seconds,
+            on_code=self._capture_callback_code,
+        )
+        try:
+            await callback.start()
+        except (
+            ConfigurationRequiredError,
+            OSError,
+            ValueError,
+        ) as exc:
+            log.warning(
+                "Local OAuth callback listener unavailable for %s: %s",
+                redirect_uri,
+                type(exc).__name__,
+            )
+            return (
+                "Local callback capture is unavailable "
+                f"({type(exc).__name__}); complete the connection manually with "
+                "the code from the redirect URL."
+            )
+        self._callbacks[redirect_uri] = callback
+        return ""
+
+    async def _capture_callback_code(self, state: str, code: str) -> None:
+        saved = await self.store.save_state_code(state, code)
+        if not saved:
+            log.info(
+                "Captured OAuth redirect ignored: state was expired or already used."
+            )
 
     async def complete_connection(
         self,
         platform: SocialPlatform,
         *,
-        code: str,
+        code: str = "",
         state: str,
         external_id: str = "",
     ) -> SocialAccount:
@@ -174,23 +216,19 @@ class SocialService:
             raise SocialAuthError(
                 "OAuth state is invalid or expired. Start the connection again."
             )
-        record = result  # consume_state now returns the record directly
-        
-        if not record:
-            raise SocialAuthError(
-                "OAuth state is invalid or expired. Start the connection again."
-            )
-        
+        record = result
         if str(record.get("platform")) != platform:
             raise SocialAuthError(
                 "OAuth state does not belong to this platform. Start again."
             )
-        
         client = self._client(platform)
-        # Use captured code from callback server if available, otherwise use provided code
-        # The code is stored in the record from save_state; fallback to provided code
-        captured_code = record.get("code") or code
-        
+        captured_code = str(record.get("code") or code or "").strip()
+        if not captured_code:
+            raise SocialAuthError(
+                "No authorization code was captured or supplied. Open the "
+                "authorization_url, approve access, then retry with the code "
+                "from the redirect URL."
+            )
         tokens = await client.exchange_code(
             code=captured_code,
             redirect_uri=str(record.get("redirect_uri") or ""),
@@ -359,6 +397,16 @@ class SocialService:
                     f"Discovered Instagram account '{identity.display_name}' linked "
                     f"to Facebook Page '{account.display_name}'."
                 )
+                granted = set(tokens.scopes) | set(
+                    (identity.tokens.scopes if identity.tokens else [])
+                )
+                if "instagram_content_publish" not in granted:
+                    warnings.append(
+                        f"Instagram account '{identity.display_name}' was discovered "
+                        "through Facebook Page credentials without the "
+                        "instagram_content_publish permission. Reconnect with the "
+                        "Instagram platform to grant Instagram publishing scopes."
+                    )
         return accounts, warnings
 
     async def disconnect(self, account_id: str) -> SocialAccount:
@@ -477,6 +525,12 @@ class SocialService:
                 "token is available; reconnect the account."
             )
         refreshed = await self._client(account.platform).refresh_tokens(tokens)
+        if not refreshed.refresh_token and tokens.refresh_token:
+            # Google (and some providers) omit the existing refresh token from
+            # refresh responses; preserve it so the next refresh still works.
+            refreshed.refresh_token = tokens.refresh_token
+        if not refreshed.scopes and tokens.scopes:
+            refreshed.scopes = list(tokens.scopes)
         updated = account.model_copy(
             update={"token_expires_at": refreshed.expires_at, "updated_at": utcnow()}
         )
@@ -536,7 +590,11 @@ class SocialService:
 
         key = idempotency_key.strip() or self._idempotency_key(draft)
         existing = await self.store.find_post_by_idempotency(key)
-        if existing is not None and existing.status in ("published", "scheduled"):
+        if existing is not None and existing.status in (
+            "published",
+            "scheduled",
+            "publishing",
+        ):
             return SocialPublishResult(
                 post=existing,
                 duplicate=True,
@@ -624,9 +682,9 @@ class SocialService:
         service, so a failure here leaves the stored record untouched.
         """
         post = await self.store.get_post(post_id)
-        if post.status != "scheduled":
+        if post.status != "publishing":
             raise ContentValidationError(
-                f"Post {post_id} is not scheduled (status: {post.status})."
+                f"Post {post_id} is not claimed for publishing (status: {post.status})."
             )
         account, tokens = await self.store.get_account(post.account_id)
         if account.platform != post.platform:
@@ -663,7 +721,25 @@ class SocialService:
                 "updated_at": utcnow(),
             }
         )
-        await self.store.save_post(updated)
+        try:
+            await self.store.save_post(updated)
+        except FillipError as exc:
+            # The platform accepted the post. Never let a local write failure be
+            # mistaken for a publish failure that could be retried (duplicate).
+            log.error(
+                "Published scheduled %s post %s to platform (%s) but could not "
+                "save the local record: %s",
+                post.platform,
+                post.id,
+                published.external_post_id,
+                type(exc).__name__,
+            )
+            raise FillipError(
+                f"The {post.platform} post was published (id "
+                f"{published.external_post_id}) but the local record could not "
+                "be updated. Verify the platform before re-scheduling to avoid "
+                "a duplicate."
+            ) from exc
         log.info(
             "Published scheduled %s post %s (%s)",
             post.platform,
@@ -722,6 +798,12 @@ class SocialService:
         )
 
     async def aclose(self) -> None:
+        for callback in list(self._callbacks.values()):
+            try:
+                await callback.close()
+            except Exception:  # noqa: BLE001 - shutdown must continue
+                pass
+        self._callbacks.clear()
         for client in self._clients.values():
             await client.aclose()
         self._clients.clear()

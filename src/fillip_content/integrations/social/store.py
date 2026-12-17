@@ -12,6 +12,9 @@ import base64
 import hashlib
 import json
 import os
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,6 +49,7 @@ _EMPTY = {
     "idempotency": {},
     "automations": {},
     "runs": {},
+    "metric_snapshots": {},
 }
 
 
@@ -57,9 +61,91 @@ def _derive_key(passphrase: str) -> bytes:
 class SocialStore:
     def __init__(self, path: str | Path, key: str | None = None) -> None:
         self._path = Path(path)
+        self._lock_path = self._path.with_suffix(self._path.suffix + ".lock")
         self._key_path = self._path.parent / ".social_token_key"
         self._fernet = Fernet(self._resolve_key(key))
         self._lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------ locking
+
+    def _try_lock_file(self) -> Any | None:
+        """Try to take an exclusive OS lock on the sidecar lock file.
+
+        Returns the open handle on success or ``None`` when another process
+        holds the lock. Uses msvcrt on Windows and fcntl on POSIX so multiple
+        workers sharing the JSON store cannot corrupt or double-claim records.
+        """
+        try:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self._lock_path, "a+b")
+        except OSError as exc:
+            raise SocialRequestError(
+                f"Social store lock file '{self._lock_path}' could not be opened "
+                f"({type(exc).__name__}). Check SOCIAL_STORE_PATH and permissions."
+            ) from exc
+        try:
+            handle.seek(0, 2)
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        return handle
+
+    @staticmethod
+    def _unlock_file(handle: Any) -> None:
+        try:
+            seek = getattr(handle, "seek", None)
+            if seek is not None:
+                handle.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    @asynccontextmanager
+    async def _exclusive(self) -> AsyncIterator[None]:
+        """Serialize store access across tasks *and* processes."""
+        async with self._lock:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 10.0
+            handle: Any | None = None
+            while handle is None:
+                handle = await asyncio.to_thread(self._try_lock_file)
+                if handle is not None:
+                    break
+                if loop.time() >= deadline:
+                    raise SocialRequestError(
+                        f"Social store at '{self._path}' is locked by another "
+                        "process. Wait for the active worker to finish or check "
+                        "for a stale process holding the lock."
+                    )
+                await asyncio.sleep(0.05)
+            try:
+                yield
+            finally:
+                await asyncio.to_thread(self._unlock_file, handle)
 
     # ------------------------------------------------------------------ crypto
 
@@ -166,7 +252,7 @@ class SocialStore:
     async def save_account(
         self, account: SocialAccount, tokens: OAuthTokens
     ) -> SocialAccount:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             record = account.model_dump(mode="json")
             record["secrets"] = self._encrypt(tokens)
@@ -177,7 +263,7 @@ class SocialStore:
     async def get_account(
         self, account_id: str
     ) -> tuple[SocialAccount, OAuthTokens]:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             record = data["accounts"].get(account_id)
         if not isinstance(record, dict):
@@ -208,7 +294,7 @@ class SocialStore:
         written store) must not make the whole listing fail with a generic
         error. The warnings never include token material or record values.
         """
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             records = list(data["accounts"].values())
         accounts: list[SocialAccount] = []
@@ -244,7 +330,7 @@ class SocialStore:
         return accounts
 
     async def delete_account(self, account_id: str) -> bool:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             removed = data["accounts"].pop(account_id, None) is not None
             if removed:
@@ -266,7 +352,7 @@ class SocialStore:
         expires_at = datetime.fromtimestamp(
             datetime.now(timezone.utc).timestamp() + ttl_seconds, tz=timezone.utc
         )
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             record: dict[str, Any] = {
                 "platform": platform,
@@ -280,8 +366,33 @@ class SocialStore:
             self._write(data)
         return expires_at
 
+    async def save_state_code(self, state: str, code: str) -> bool:
+        """Attach a callback-captured authorization code to a pending state.
+
+        The state must still exist and be unexpired; otherwise the code is
+        ignored (the state was already consumed or timed out).
+        """
+        if not state or not code:
+            return False
+        async with self._exclusive():
+            data = self._read()
+            record = data["states"].get(state)
+            if not isinstance(record, dict):
+                return False
+            try:
+                expires_at = datetime.fromisoformat(str(record.get("expires_at")))
+            except ValueError:
+                return False
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= datetime.now(timezone.utc):
+                return False
+            record["code"] = code
+            self._write(data)
+        return True
+
     async def consume_state(self, state: str) -> dict[str, Any] | None:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             record = data["states"].pop(state, None)
             if record is not None:
@@ -292,14 +403,45 @@ class SocialStore:
             expires_at = datetime.fromisoformat(str(record.get("expires_at")))
         except ValueError:
             return None
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
         if expires_at <= datetime.now(timezone.utc):
             return None
         return record
 
     # ------------------------------------------------------------------ posts
 
+    async def claim_scheduled_post(
+        self, post_id: str, *, now: datetime | None = None
+    ) -> SocialPost | None:
+        """Atomically transition one due scheduled post to ``publishing``.
+
+        Returns the claimed post, or ``None`` when the post is no longer due or
+        was already claimed by another worker/call. The lock makes the check
+        and write one critical section within this process.
+        """
+        moment = now or utcnow()
+        async with self._exclusive():
+            data = self._read()
+            record = data["posts"].get(post_id)
+            if not isinstance(record, dict):
+                return None
+            post = SocialPost.model_validate(record)
+            if post.status != "scheduled" or post.scheduled_at is None:
+                return None
+            if post.scheduled_at > moment:
+                return None
+            if post.next_attempt_at is not None and post.next_attempt_at > moment:
+                return None
+            claimed = post.model_copy(
+                update={"status": "publishing", "updated_at": moment}
+            )
+            data["posts"][post.id] = claimed.model_dump(mode="json")
+            self._write(data)
+        return claimed
+
     async def save_post(self, post: SocialPost) -> SocialPost:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             data["posts"][post.id] = post.model_dump(mode="json")
             if post.idempotency_key:
@@ -308,7 +450,7 @@ class SocialStore:
         return post
 
     async def get_post(self, post_id: str) -> SocialPost:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             record = data["posts"].get(post_id)
         if not isinstance(record, dict):
@@ -322,7 +464,7 @@ class SocialStore:
         *,
         status: SocialPostStatus | None = None,
     ) -> list[SocialPost]:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             records = list(data["posts"].values())
         posts = [
@@ -342,7 +484,7 @@ class SocialStore:
     ) -> SocialPost | None:
         if not idempotency_key:
             return None
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             post_id = data["idempotency"].get(idempotency_key)
             record = data["posts"].get(post_id) if post_id else None
@@ -353,14 +495,14 @@ class SocialStore:
     # --------------------------------------------------------------- automations
 
     async def save_automation(self, automation: Automation) -> Automation:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             data["automations"][automation.id] = automation.model_dump(mode="json")
             self._write(data)
         return automation
 
     async def get_automation(self, automation_id: str) -> Automation:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             record = data["automations"].get(automation_id)
         if not isinstance(record, dict):
@@ -370,7 +512,7 @@ class SocialStore:
     async def list_automations(
         self, *, enabled: bool | None = None
     ) -> list[Automation]:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             records = list(data["automations"].values())
         items = [
@@ -383,8 +525,68 @@ class SocialStore:
         items.sort(key=lambda item: item.created_at)
         return items
 
+    async def claim_due_automation(
+        self,
+        automation_id: str,
+        *,
+        now: datetime | None = None,
+        next_run_at: datetime,
+    ) -> Automation | None:
+        """Atomically advance a due automatic rule so only one worker runs it."""
+        moment = now or utcnow()
+        async with self._exclusive():
+            data = self._read()
+            record = data["automations"].get(automation_id)
+            if not isinstance(record, dict):
+                return None
+            automation = Automation.model_validate(record)
+            if (
+                not automation.enabled
+                or automation.mode != "automatic"
+                or automation.interval_seconds <= 0
+                or automation.next_run_at is None
+                or automation.next_run_at > moment
+            ):
+                return None
+            claimed = automation.model_copy(
+                update={"next_run_at": next_run_at, "updated_at": moment}
+            )
+            data["automations"][automation_id] = claimed.model_dump(mode="json")
+            self._write(data)
+        return claimed
+
+    # ---------------------------------------------------------------- metrics
+
+    async def get_metric_snapshot(self, key: str) -> dict[str, Any] | None:
+        async with self._exclusive():
+            data = self._read()
+            record = data["metric_snapshots"].get(key)
+        if not isinstance(record, dict):
+            return None
+        metrics = record.get("metrics")
+        if not isinstance(metrics, dict):
+            return None
+        return record
+
+    async def save_metric_snapshot(
+        self,
+        key: str,
+        *,
+        metrics: dict[str, Any],
+        fetched_at: datetime,
+        simulated: bool = False,
+    ) -> None:
+        async with self._exclusive():
+            data = self._read()
+            data["metric_snapshots"][key] = {
+                "metrics": dict(metrics),
+                "fetched_at": fetched_at.isoformat(),
+                "simulated": bool(simulated),
+            }
+            self._write(data)
+
     async def delete_automation(self, automation_id: str) -> Automation | None:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             record = data["automations"].pop(automation_id, None)
             if record is not None:
@@ -394,14 +596,14 @@ class SocialStore:
         return Automation.model_validate(record)
 
     async def save_run(self, run: AutomationRun) -> AutomationRun:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             data["runs"][run.id] = run.model_dump(mode="json")
             self._write(data)
         return run
 
     async def get_run(self, run_id: str) -> AutomationRun:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             record = data["runs"].get(run_id)
         if not isinstance(record, dict):
@@ -411,7 +613,7 @@ class SocialStore:
     async def list_runs(
         self, automation_id: str | None = None, limit: int = 20
     ) -> list[AutomationRun]:
-        async with self._lock:
+        async with self._exclusive():
             data = self._read()
             records = list(data["runs"].values())
         items = [

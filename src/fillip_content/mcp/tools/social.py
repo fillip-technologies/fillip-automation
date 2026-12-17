@@ -35,8 +35,11 @@ def register(server: MCPServer, runtime: Runtime) -> None:
 
     @server.tool(
         description=(
-            "Start OAuth for a platform. Returns an authorization URL and state; "
-            "open the URL, approve access, then call complete_social_connection."
+            "Start OAuth for a platform. Returns an authorization URL and single-use "
+            "state; open the URL and approve access. In live mode a local loopback "
+            "callback listener captures the code automatically (when the redirect "
+            "URI is local and the port is free); otherwise pass the redirect code "
+            "to complete_social_connection."
         )
     )
     @guard
@@ -49,13 +52,17 @@ def register(server: MCPServer, runtime: Runtime) -> None:
 
     @server.tool(
         description=(
-            "Finish OAuth: exchange the returned code and state, store the encrypted "
-            "token and register the account/page/channel."
+            "Finish OAuth: exchange the authorization code and single-use state, "
+            "store the encrypted token and register the account/page/channel. "
+            "code may be omitted when the local callback listener captured it."
         )
     )
     @guard
     async def complete_social_connection(
-        platform: SocialPlatform, code: str, state: str, external_id: str = ""
+        platform: SocialPlatform,
+        code: str = "",
+        state: str = "",
+        external_id: str = "",
     ) -> SocialAccount:
         return await runtime.social_service.complete_connection(
             platform, code=code, state=state, external_id=external_id
@@ -119,8 +126,9 @@ def register(server: MCPServer, runtime: Runtime) -> None:
 
     @server.tool(
         description=(
-            "Publish a social post immediately to a connected account. Explicit call "
-            "only; duplicate publication is prevented. Scheduled posts are Phase 4."
+            "Publish a social post immediately to a connected account, or schedule "
+            "it when draft.scheduled_at is in the future. Explicit call only; "
+            "duplicate publication is prevented by idempotency key."
         )
     )
     @guard

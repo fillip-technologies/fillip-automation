@@ -9,7 +9,9 @@ from pydantic import BaseModel, Field, field_validator
 
 SocialPlatform = Literal["linkedin", "facebook", "instagram", "x", "youtube"]
 SocialAccountType = Literal["person", "page", "channel"]
-SocialPostStatus = Literal["draft", "scheduled", "published", "failed", "cancelled"]
+SocialPostStatus = Literal[
+    "draft", "scheduled", "publishing", "published", "failed", "cancelled"
+]
 
 
 def utcnow() -> datetime:

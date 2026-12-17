@@ -40,6 +40,10 @@ from fillip_content.utils.logging import get_logger
 
 log = get_logger("automation_service")
 
+# An in-flight "publishing" claim older than this is treated as interrupted by
+# a crash and failed permanently rather than retried (duplicate risk).
+_STALE_PUBLISHING_SECONDS = 900
+
 
 def _next_run(now: datetime, interval_seconds: int, tz_name: str) -> datetime | None:
     if interval_seconds <= 0:
@@ -158,6 +162,23 @@ class AutomationService:
             result = AutomationTargetResult(
                 platform=target.platform, account_id=target.account_id
             )
+            key = (
+                f"{idempotency_prefix}:{blog_id}:"
+                f"{target.platform}:{target.account_id}"
+            )
+            # Check the deterministic key before calling the AI provider so a
+            # repeated run/worker restart reuses the existing publication and
+            # does not pay for duplicate copy generation.
+            existing = await self.store.find_post_by_idempotency(key)
+            if existing is not None and existing.status in (
+                "published",
+                "scheduled",
+                "publishing",
+            ):
+                result.post_id = existing.id
+                result.status = "duplicate"
+                results.append(result)
+                continue
             try:
                 draft: SocialPostDraft = await self.social.generate_post(
                     platform=target.platform,
@@ -169,10 +190,7 @@ class AutomationService:
                     draft.scheduled_at = scheduled_at
                 published = await self.social.publish(
                     draft,
-                    idempotency_key=(
-                        f"{idempotency_prefix}:{blog_id}:"
-                        f"{target.platform}:{target.account_id}"
-                    ),
+                    idempotency_key=key,
                 )
                 result.post_id = published.post.id
                 result.status = (
@@ -226,12 +244,25 @@ class AutomationService:
         except FillipError as exc:
             run.status = "failed"
             run.error = str(exc)
+        except Exception as exc:  # noqa: BLE001 - always close out the run record
+            run.status = "failed"
+            run.error = f"Unexpected error: {type(exc).__name__}"
+            log.warning(
+                "Automation %s run %s failed unexpectedly: %s",
+                automation.id,
+                run.id,
+                type(exc).__name__,
+            )
         finally:
             run.finished_at = utcnow()
             automation.last_run_at = run.finished_at
             automation.last_status = run.status
             automation.updated_at = run.finished_at
-            if automation.mode == "automatic" and automation.interval_seconds > 0:
+            if (
+                automation.enabled
+                and automation.mode == "automatic"
+                and automation.interval_seconds > 0
+            ):
                 automation.next_run_at = _next_run(
                     run.finished_at,
                     automation.interval_seconds,
@@ -247,6 +278,32 @@ class AutomationService:
     async def process_due_posts(self, limit: int = 25) -> ProcessDueResult:
         result = ProcessDueResult()
         now = utcnow()
+        # A process crash during an in-flight publish leaves status="publishing".
+        # Never auto-retry those (the platform call may already have succeeded);
+        # fail them loudly so an operator verifies before re-scheduling.
+        stale_cutoff = now - timedelta(seconds=_STALE_PUBLISHING_SECONDS)
+        for stale in await self.store.list_posts(status="publishing", limit=200):
+            if stale.updated_at > stale_cutoff:
+                continue
+            failed = stale.model_copy(
+                update={
+                    "status": "failed",
+                    "error": (
+                        "Publishing was interrupted before completion. Verify the "
+                        "post on the platform before scheduling it again to avoid "
+                        "a duplicate."
+                    ),
+                    "next_attempt_at": None,
+                    "updated_at": utcnow(),
+                }
+            )
+            await self.store.save_post(failed)
+            result.failed += 1
+            result.messages.append(
+                f"{stale.id}: failed permanently (publishing interrupted; "
+                "verify on the platform before rescheduling)"
+            )
+
         scheduled = await self.store.list_posts(status="scheduled", limit=200)
         due = [
             post
@@ -275,27 +332,31 @@ class AutomationService:
                 result.failed += 1
                 result.messages.append(f"{post.id}: failed permanently: {exc}")
                 continue
+            claimed = await self.store.claim_scheduled_post(post.id, now=now)
+            if claimed is None:
+                # Another call/worker already claimed or rescheduled it.
+                continue
             try:
-                published = await self.social.publish_scheduled_post(post.id)
+                published = await self.social.publish_scheduled_post(claimed.id)
                 result.published += 1
                 result.post_ids.append(published.id)
             except (SocialAuthError, SocialPermissionError) as exc:
-                failed = post.model_copy(
+                failed = claimed.model_copy(
                     update={
                         "status": "failed",
                         "error": str(exc),
-                        "attempts": post.attempts + 1,
+                        "attempts": claimed.attempts + 1,
                         "next_attempt_at": None,
                         "updated_at": utcnow(),
                     }
                 )
                 await self.store.save_post(failed)
                 result.failed += 1
-                result.messages.append(f"{post.id}: failed permanently: {exc}")
+                result.messages.append(f"{claimed.id}: failed permanently: {exc}")
             except (SocialRateLimitError, SocialRequestError) as exc:
-                attempts = post.attempts + 1
+                attempts = claimed.attempts + 1
                 if attempts >= self.settings.automation_max_attempts:
-                    failed = post.model_copy(
+                    failed = claimed.model_copy(
                         update={
                             "status": "failed",
                             "error": str(exc),
@@ -307,15 +368,16 @@ class AutomationService:
                     await self.store.save_post(failed)
                     result.failed += 1
                     result.messages.append(
-                        f"{post.id}: failed after {attempts} attempts: {exc}"
+                        f"{claimed.id}: failed after {attempts} attempts: {exc}"
                     )
                 else:
                     if isinstance(exc, SocialRateLimitError) and exc.retry_after:
                         delay = exc.retry_after
                     else:
                         delay = min(60 * (2 ** (attempts - 1)), 3600)
-                    retry = post.model_copy(
+                    retry = claimed.model_copy(
                         update={
+                            "status": "scheduled",
                             "error": str(exc),
                             "attempts": attempts,
                             "next_attempt_at": utcnow() + timedelta(seconds=delay),
@@ -325,23 +387,23 @@ class AutomationService:
                     await self.store.save_post(retry)
                     result.retried += 1
                     result.messages.append(
-                        f"{post.id}: retry {attempts} scheduled in {delay}s: {exc}"
+                        f"{claimed.id}: retry {attempts} scheduled in {delay}s: {exc}"
                     )
             except FillipError as exc:
                 # Unexpected validation-style failure: fail permanently rather
                 # than retrying a post that can never succeed as-is.
-                failed = post.model_copy(
+                failed = claimed.model_copy(
                     update={
                         "status": "failed",
                         "error": str(exc),
-                        "attempts": post.attempts + 1,
+                        "attempts": claimed.attempts + 1,
                         "next_attempt_at": None,
                         "updated_at": utcnow(),
                     }
                 )
                 await self.store.save_post(failed)
                 result.failed += 1
-                result.messages.append(f"{post.id}: failed: {exc}")
+                result.messages.append(f"{claimed.id}: failed: {exc}")
         return result
 
     async def process_due_automations(self) -> int:
@@ -353,9 +415,21 @@ class AutomationService:
             and item.next_run_at is not None
             and item.next_run_at <= now
         ]
+        claimed_count = 0
         for automation in due:
-            await self.run_automation(automation.id)
-        return len(due)
+            next_run = _next_run(
+                now, automation.interval_seconds, automation.timezone
+            )
+            if next_run is None:
+                continue
+            claimed = await self.store.claim_due_automation(
+                automation.id, now=now, next_run_at=next_run
+            )
+            if claimed is None:
+                continue
+            claimed_count += 1
+            await self.run_automation(claimed.id)
+        return claimed_count
 
     async def process_due(self, limit: int = 25) -> ProcessDueResult:
         result = await self.process_due_posts(limit=limit)

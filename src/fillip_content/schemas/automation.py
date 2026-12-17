@@ -84,3 +84,8 @@ class ProcessDueResult(BaseModel):
     automations_run: int = 0
     post_ids: list[str] = Field(default_factory=list)
     messages: list[str] = Field(default_factory=list)
+    blogs_published: int = 0
+    blogs_failed: int = 0
+    blogs_retried: int = 0
+    schedule_ids: list[str] = Field(default_factory=list)
+    blog_ids: list[str] = Field(default_factory=list)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fillip_content.config.settings import Settings
@@ -37,6 +38,9 @@ from fillip_content.schemas.automation import (
 from fillip_content.schemas.social import SocialPostDraft, utcnow
 from fillip_content.services.social_service import SocialService
 from fillip_content.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from fillip_content.services.blog_schedule_service import BlogScheduleService
 
 log = get_logger("automation_service")
 
@@ -63,11 +67,13 @@ class AutomationService:
         store: SocialStore,
         social: SocialService,
         cms: CMSClient,
+        blog_schedules: "BlogScheduleService | None" = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.social = social
         self.cms = cms
+        self.blog_schedules = blog_schedules
         self._poll_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------- rules
@@ -431,9 +437,24 @@ class AutomationService:
             await self.run_automation(claimed.id)
         return claimed_count
 
-    async def process_due(self, limit: int = 25) -> ProcessDueResult:
+    async def process_due(
+        self, limit: int = 25, *, now: datetime | None = None
+    ) -> ProcessDueResult:
         result = await self.process_due_posts(limit=limit)
         result.automations_run = await self.process_due_automations()
+        if self.blog_schedules is not None:
+            blog_result = await self.blog_schedules.process_due(
+                limit=limit, now=now
+            )
+            result.published += blog_result.published
+            result.failed += blog_result.failed
+            result.retried += blog_result.retried
+            result.blogs_published = blog_result.published
+            result.blogs_failed = blog_result.failed
+            result.blogs_retried = blog_result.retried
+            result.schedule_ids.extend(blog_result.schedule_ids)
+            result.blog_ids.extend(blog_result.blog_ids)
+            result.messages.extend(blog_result.messages)
         return result
 
     # ---------------------------------------------------------------- poll loop

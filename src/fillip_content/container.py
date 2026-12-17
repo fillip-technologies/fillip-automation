@@ -18,8 +18,12 @@ from fillip_content.integrations.research.provider import (
     build_research_provider,
 )
 from fillip_content.integrations.social.store import SocialStore
+from fillip_content.integrations.storage.blog_imports import BlogImportStore
+from fillip_content.integrations.storage.blog_schedules import BlogScheduleStore
 from fillip_content.services.analytics_service import AnalyticsService
 from fillip_content.services.automation_service import AutomationService
+from fillip_content.services.blog_import_service import BlogImportService
+from fillip_content.services.blog_schedule_service import BlogScheduleService
 from fillip_content.services.blog_service import BlogService
 from fillip_content.services.media_service import MediaService
 from fillip_content.services.research_service import ResearchService
@@ -54,6 +58,10 @@ class Runtime:
         self._validation_service: ValidationService | None = None
         self._media_service: MediaService | None = None
         self._blog_service: BlogService | None = None
+        self._blog_import_service: BlogImportService | None = None
+        self._blog_schedule_service: BlogScheduleService | None = None
+        self._blog_import_store: BlogImportStore | None = None
+        self._blog_schedule_store: BlogScheduleStore | None = None
         self._social_store: SocialStore | None = None
         self._social_service: SocialService | None = None
         self._automation_service: AutomationService | None = None
@@ -121,6 +129,38 @@ class Runtime:
         return self._blog_service
 
     @property
+    def blog_import_store(self) -> BlogImportStore:
+        if self._blog_import_store is None:
+            self._blog_import_store = BlogImportStore(
+                self.settings.blog_import_store_path
+            )
+        return self._blog_import_store
+
+    @property
+    def blog_import_service(self) -> BlogImportService:
+        if self._blog_import_service is None:
+            self._blog_import_service = BlogImportService(
+                self.settings, self.blog_service, self.blog_import_store
+            )
+        return self._blog_import_service
+
+    @property
+    def blog_schedule_store(self) -> BlogScheduleStore:
+        if self._blog_schedule_store is None:
+            self._blog_schedule_store = BlogScheduleStore(
+                self.settings.blog_schedule_store_path
+            )
+        return self._blog_schedule_store
+
+    @property
+    def blog_schedule_service(self) -> BlogScheduleService:
+        if self._blog_schedule_service is None:
+            self._blog_schedule_service = BlogScheduleService(
+                self.settings, self.blog_schedule_store, self.blog_service
+            )
+        return self._blog_schedule_service
+
+    @property
     def social_store(self) -> SocialStore:
         if self._social_store is None:
             self._social_store = SocialStore(
@@ -141,7 +181,11 @@ class Runtime:
     def automation_service(self) -> AutomationService:
         if self._automation_service is None:
             self._automation_service = AutomationService(
-                self.settings, self.social_store, self.social_service, self.cms
+                self.settings,
+                self.social_store,
+                self.social_service,
+                self.cms,
+                blog_schedules=self.blog_schedule_service,
             )
         return self._automation_service
 

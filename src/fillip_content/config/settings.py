@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from fillip_content.errors import ConfigurationRequiredError
@@ -141,6 +141,26 @@ class Settings(BaseSettings):
     automation_poll_seconds: int = Field(default=0, ge=0, le=86400)
     automation_max_attempts: int = Field(default=3, ge=1, le=10)
 
+    # Blog file import and scheduled blog publishing
+    blog_import_dir: str = "content/blogs"
+    # Empty = use the same data directory as SOCIAL_STORE_PATH (project data/
+    # by default, or the temp directory in isolated tests).
+    blog_import_store_path: str = ""
+    blog_schedule_store_path: str = ""
+    # Default IANA timezone for naive scheduled_at values.
+    scheduler_timezone: str = Field(
+        default="Asia/Kolkata",
+        validation_alias=AliasChoices(
+            "scheduler_timezone",
+            "blog_schedule_timezone",
+            "blog_scheduler_timezone",
+            "blog_timezone",
+        ),
+    )
+    # Bounded exponential backoff for temporary scheduled-blog publish errors.
+    blog_schedule_retry_base_seconds: int = Field(default=60, ge=0, le=3600)
+    blog_schedule_retry_max_seconds: int = Field(default=3600, ge=1, le=86400)
+
     # App
     default_language: str = "en"
     log_level: str = "INFO"
@@ -191,6 +211,10 @@ class Settings(BaseSettings):
         "youtube_client_id",
         "youtube_redirect_uri",
         "youtube_default_category_id",
+        "blog_import_dir",
+        "blog_import_store_path",
+        "blog_schedule_store_path",
+        "scheduler_timezone",
         "company_name",
         "company_description",
         "company_author_name",
@@ -212,7 +236,13 @@ class Settings(BaseSettings):
     def _resolve_storage_paths(self) -> "Settings":
         """Make relative data paths independent of the process working directory."""
         base = _base_dir()
-        for name in ("mock_cms_path", "social_store_path"):
+        for name in (
+            "mock_cms_path",
+            "social_store_path",
+            "blog_import_dir",
+            "blog_import_store_path",
+            "blog_schedule_store_path",
+        ):
             value = getattr(self, name)
             if not value:
                 continue
@@ -220,6 +250,17 @@ class Settings(BaseSettings):
             if not path.is_absolute():
                 path = base / path
             setattr(self, name, str(path.resolve()))
+        data_dir = (
+            Path(self.social_store_path).parent
+            if self.social_store_path
+            else _base_dir() / "data"
+        )
+        for name, filename in (
+            ("blog_import_store_path", "blog_imports.json"),
+            ("blog_schedule_store_path", "blog_schedules.json"),
+        ):
+            if not getattr(self, name):
+                setattr(self, name, str((data_dir / filename).resolve()))
         return self
 
     # ------------------------------------------------------------------ helpers
@@ -344,10 +385,10 @@ class Settings(BaseSettings):
             )
         if self.cms_mode == "live":
             warnings.append(
-                "CMS_MODE=live: the adapter targets the proposed "
-                "/api/integrations/blogs REST contract. The Next.js CMS has not "
-                "deployed it yet, so live calls will fail until it exists. No mock "
-                "fallback is used."
+                "CMS_MODE=live: the adapter targets the Fillip CMS Blog API "
+                "(/api/integrations/blogs, including multipart /upload). The "
+                "website API has not been deployed yet, so live calls will fail "
+                "until it exists. No mock fallback is used."
             )
         if not self.research_configured:
             warnings.append(

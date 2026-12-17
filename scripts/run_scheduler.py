@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone scheduler worker for due social posts and automatic automations.
+"""Standalone scheduler worker for due social posts, blogs and automations.
 
 Runs the same `AutomationService.process_due` loop as the MCP server without
 needing an MCP host. Requires `AUTOMATION_POLL_SECONDS > 0`; configuration is
@@ -56,8 +56,9 @@ async def run_scheduler() -> None:
 
     runtime.automation_service.start_polling()
     log.info(
-        "Scheduler started independently (pid=%s). Processing due posts and "
-        "automatic automations every %s seconds. SOCIAL_MODE=%s, CMS_MODE=%s",
+        "Scheduler started independently (pid=%s). Processing due social posts, "
+        "scheduled blogs and automatic automations every %s seconds. "
+        "SOCIAL_MODE=%s, CMS_MODE=%s",
         os.getpid(),
         settings.automation_poll_seconds,
         settings.social_mode,

@@ -1,8 +1,8 @@
 """Mapping between internal blog schemas and the Fillip CMS blog contract.
 
-Contract source: `BLOG_API.md` (base path `/api/integrations/blogs`). The CMS
-stores content as HTML and uses camelCase field names; this module is the single
-place where that translation happens.
+Contract source: `MCP-BLOG-API.md`. The CMS base URL already includes
+`/api/integrations/blogs`, stores content as HTML and uses camelCase field
+names; this module is the single place where that translation happens.
 
 Nothing here invents fields: internal-only fields with no CMS equivalent are
 dropped from outgoing payloads and never overwrite CMS data.
@@ -11,6 +11,7 @@ dropped from outgoing payloads and never overwrite CMS data.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -48,6 +49,22 @@ def _as_tags(value: Any) -> list[str]:
     return [str(value).strip()]
 
 
+def _as_keywords(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        return ", ".join(str(item).strip() for item in value if str(item).strip())
+    return str(value).strip()
+
+
+def _author_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return str(value.get("name") or "").strip()
+    return str(value).strip()
+
+
 def _keywords(blog: Blog) -> str:
     if blog.seo_keywords.strip():
         return blog.seo_keywords.strip()
@@ -58,6 +75,13 @@ def _keywords(blog: Blog) -> str:
         if cleaned and cleaned not in seen:
             seen.append(cleaned)
     return ", ".join(seen)
+
+
+def _iso_datetime(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    parsed = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 _HTML_HINT = re.compile(
@@ -81,10 +105,10 @@ def content_html(blog: Blog) -> str:
 
 
 def blog_payload(blog: Blog, *, published: bool = False) -> dict[str, Any]:
-    """Body for `POST /api/integrations/blogs`.
+    """Exact body for `POST` on the Fillip CMS blogs base URL.
 
-    New posts always default to `published: false` unless the caller explicitly
-    asks otherwise (the adapter never does on create).
+    New posts always default to `published: false`; the adapter never creates
+    an already-published post. Only documented fields are sent.
     """
     return {
         "title": blog.title,
@@ -95,10 +119,12 @@ def blog_payload(blog: Blog, *, published: bool = False) -> dict[str, Any]:
         "author": blog.author_name,
         "category": blog.category,
         "tags": _as_tags(blog.tags),
+        "readingTime": blog.reading_time,
+        "publishedAt": _iso_datetime(blog.published_at),
+        "updatedAt": _iso_datetime(blog.updated_at),
         "seoTitle": blog.meta_title,
         "seoDescription": blog.meta_description,
         "seoKeywords": _keywords(blog),
-        "readingTime": blog.reading_time,
         "published": bool(published),
     }
 
@@ -107,12 +133,17 @@ def update_payload(fields: dict[str, Any]) -> dict[str, Any]:
     """Translate an internal partial patch into a CMS PATCH body.
 
     Only explicitly supplied fields are included, so the CMS preserves every
-    other field on the post.
+    other field on the post. Slug and publication state are never patchable.
     """
     if "slug" in fields:
         raise CMSRequestError(
             "The Fillip CMS does not allow changing a post slug. Create a new "
             "draft with the desired slug instead."
+        )
+    if "published" in fields:
+        raise CMSRequestError(
+            "Publication state cannot be changed with an update. Use "
+            "publish_blog to publish or unpublish the post."
         )
 
     payload: dict[str, Any] = {}
@@ -146,10 +177,20 @@ def update_payload(fields: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _unwrap(payload: Any) -> dict[str, Any]:
+def _unwrap(
+    payload: Any, *, sanitize: Callable[[str], str] | None = None
+) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise CMSRequestError(
             "Fillip CMS returned an unexpected response body (expected a JSON object)."
+        )
+    if payload.get("ok") is False:
+        detail = str(payload.get("error") or payload.get("message") or "").strip()
+        if sanitize is not None:
+            detail = sanitize(detail)
+        raise CMSRequestError(
+            "Fillip CMS reported an unsuccessful response"
+            + (f": {detail[:300]}" if detail else ".")
         )
     for key in ("post", "blog", "data", "item"):
         value = payload.get(key)
@@ -170,9 +211,15 @@ def _parse_datetime(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def blog_from_response(payload: Any) -> Blog:
-    """Parse a CMS post (flat or `{ok, post}`) into the internal `Blog` model."""
-    data = _unwrap(payload)
+def blog_from_response(
+    payload: Any, *, sanitize: Callable[[str], str] | None = None
+) -> Blog:
+    """Parse a CMS post (`{ok, post}` or flat) into the internal `Blog` model.
+
+    List items intentionally omit content/tags/seo/url; missing fields use the
+    schema defaults and never fail validation or invent values.
+    """
+    data = _unwrap(payload, sanitize=sanitize)
     seo = data.get("seo") if isinstance(data.get("seo"), dict) else {}
     slug = str(data.get("slug") or "")
     published = bool(data.get("published", False))
@@ -187,13 +234,13 @@ def blog_from_response(payload: Any) -> Blog:
         "excerpt": str(data.get("excerpt") or ""),
         "body_markdown": str(content),
         "content_format": "html",
-        "author_name": str(data.get("author") or ""),
+        "author_name": _author_text(data.get("author")),
         "category": str(data.get("category") or ""),
         "tags": _as_tags(data.get("tags")),
         "featured_image": str(data.get("featuredImage") or ""),
         "meta_title": str(seo.get("title") or data.get("seoTitle") or ""),
         "meta_description": str(seo.get("description") or data.get("seoDescription") or ""),
-        "seo_keywords": str(seo.get("keywords") or data.get("seoKeywords") or ""),
+        "seo_keywords": _as_keywords(seo.get("keywords") or data.get("seoKeywords")),
         "reading_time": str(data.get("readingTime") or ""),
         "published_at": _parse_datetime(data.get("publishedAt")),
         "updated_at": _parse_datetime(data.get("updatedAt")),
@@ -212,10 +259,14 @@ def blog_from_response(payload: Any) -> Blog:
 
 
 def publish_result_from_response(
-    payload: Any, *, blog: Blog, published: bool = True
+    payload: Any,
+    *,
+    blog: Blog,
+    published: bool = True,
+    sanitize: Callable[[str], str] | None = None,
 ) -> PublishResult:
-    """Parse `POST /api/integrations/blogs/:slug/publish`."""
-    data = _unwrap(payload)
+    """Parse `POST /{slug}/publish`."""
+    data = _unwrap(payload, sanitize=sanitize)
     published_at = _parse_datetime(data.get("publishedAt")) or blog.published_at
     url = str(data.get("url") or blog.url or "")
     if not published:

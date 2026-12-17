@@ -53,8 +53,8 @@ def register(server: MCPServer, runtime: Runtime) -> None:
 
     @server.tool(
         description=(
-            "Publish all due scheduled posts (with retry/backoff) and run due "
-            "automatic automations. Safe to call repeatedly."
+            "Publish all due scheduled social posts, due scheduled blogs and due "
+            "automatic automations (with retry/backoff). Safe to call repeatedly."
         )
     )
     @guard

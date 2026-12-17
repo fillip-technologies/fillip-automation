@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from mcp.server.mcpserver import MCPServer
 
 from fillip_content.container import Runtime
@@ -15,6 +17,12 @@ from fillip_content.schemas.blog import (
     DeleteResult,
     GeneratedBlog,
     PublishResult,
+)
+from fillip_content.schemas.blog_import import ImportBlogFilesResult
+from fillip_content.schemas.blog_schedule import (
+    BlogSchedule,
+    BlogScheduleList,
+    BlogScheduleStatus,
 )
 from fillip_content.schemas.common import ValidationReport
 
@@ -133,6 +141,100 @@ def register(server: MCPServer, runtime: Runtime) -> None:
     @guard
     async def delete_blog(blog_id: str, confirm: bool = False) -> DeleteResult:
         return await runtime.blog_service.delete_blog(blog_id, confirm=confirm)
+
+    @server.tool(
+        description=(
+            "Import finished .md/.txt blog files from content/blogs (all files, or "
+            "selected filenames) as CMS drafts. Supports optional Markdown "
+            "frontmatter title/excerpt/category/tags/featured_image. Validates with "
+            "existing validation, skips already-imported files, never publishes, and "
+            "never modifies or deletes source files."
+        )
+    )
+    @guard
+    async def import_blog_files(
+        files: list[str] | None = None,
+        filenames: list[str] | None = None,
+        content_dir: str = "",
+    ) -> ImportBlogFilesResult:
+        selected = files if files is not None else filenames
+        if files is not None and filenames is not None:
+            selected = list(files) + list(filenames)
+        return await runtime.blog_import_service.import_files(
+            selected, content_dir=content_dir
+        )
+
+    @server.tool(
+        description=(
+            "Schedule an existing draft blog for automatic publication at "
+            "scheduled_at. Naive datetimes are interpreted in timezone (default "
+            "Asia/Kolkata). The blog stays a draft until due."
+        )
+    )
+    @guard
+    async def schedule_blog(
+        blog_id: str,
+        scheduled_at: datetime | str,
+        timezone: str = "",
+        idempotency_key: str = "",
+    ) -> BlogSchedule:
+        return await runtime.blog_schedule_service.schedule_blog(
+            blog_id,
+            scheduled_at,
+            timezone_name=timezone,
+            idempotency_key=idempotency_key,
+        )
+
+    @server.tool(
+        description=(
+            "Create a scheduled publication for an existing draft blog (same "
+            "workflow as schedule_blog). scheduled_at is interpreted in timezone "
+            "(default Asia/Kolkata) when no UTC offset is supplied."
+        )
+    )
+    @guard
+    async def create_blog_schedule(
+        blog_id: str,
+        scheduled_at: datetime | str,
+        timezone: str = "",
+        idempotency_key: str = "",
+    ) -> BlogSchedule:
+        return await runtime.blog_schedule_service.create_blog_schedule(
+            blog_id,
+            scheduled_at,
+            timezone_name=timezone,
+            idempotency_key=idempotency_key,
+        )
+
+    @server.tool(
+        description=(
+            "List scheduled blog publications with status, attempts, last error, "
+            "scheduled time and publication time."
+        )
+    )
+    @guard
+    async def list_scheduled_blogs(
+        status: BlogScheduleStatus | None = None,
+        blog_id: str = "",
+        limit: int = 100,
+    ) -> BlogScheduleList:
+        return await runtime.blog_schedule_service.list_schedules(
+            status=status, blog_id=blog_id, limit=limit
+        )
+
+    @server.tool(
+        description=(
+            "Cancel a scheduled blog publication by schedule_id (or active blog_id) "
+            "so it will not be published when due."
+        )
+    )
+    @guard
+    async def cancel_scheduled_blog(
+        schedule_id: str = "", blog_id: str = ""
+    ) -> BlogSchedule:
+        return await runtime.blog_schedule_service.cancel_schedule(
+            schedule_id=schedule_id, blog_id=blog_id
+        )
 
     @server.tool(
         description=(

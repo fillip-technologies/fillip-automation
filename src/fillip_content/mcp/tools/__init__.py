@@ -25,6 +25,7 @@ from fillip_content.errors import (
     SocialPermissionError,
     SocialRateLimitError,
     SocialRequestError,
+    StorageError,
 )
 
 log = logging.getLogger("fillip_content.mcp.tools")
@@ -73,6 +74,8 @@ def _category(exc: BaseException) -> str:
         return "request"
     if isinstance(exc, (ProviderError, AIProviderError)):
         return "provider"
+    if isinstance(exc, StorageError):
+        return "storage"
     if isinstance(exc, OSError):
         return "storage"
     if isinstance(exc, (ValueError, TypeError, KeyError, AttributeError, LookupError)):

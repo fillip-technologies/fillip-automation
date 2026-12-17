@@ -30,6 +30,11 @@ REQUIRED_TOOLS = {
     "update_blog",
     "publish_blog",
     "delete_blog",
+    "import_blog_files",
+    "schedule_blog",
+    "create_blog_schedule",
+    "list_scheduled_blogs",
+    "cancel_scheduled_blog",
     "generate_blog",  # complete workflow per plan §7
     "list_social_platforms",
     "start_social_connection",

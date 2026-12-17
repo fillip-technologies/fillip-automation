@@ -1,13 +1,14 @@
-"""Live Fillip CMS adapter tests against the BLOG_API.md REST contract.
+"""Live Fillip CMS adapter tests against the MCP-BLOG-API.md contract.
 
 Every HTTP call is mocked with `httpx.MockTransport`. No real publishing,
-deletion or network request is ever made.
+deletion, upload or network request is ever made.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -21,8 +22,9 @@ from fillip_content.errors import (
     CMSNotFoundError,
     CMSRateLimitError,
     CMSRequestError,
-    ConfigurationRequiredError,
+    CMSValidationError,
     ContentValidationError,
+    FillipError,
 )
 from fillip_content.integrations.cms.fillip_nextjs.client import FillipNextjsCMSClient
 from fillip_content.mcp.server import create_server
@@ -30,15 +32,15 @@ from fillip_content.schemas.blog import Blog, BlogInput
 from fillip_content.services.blog_service import BlogService
 from fillip_content.services.validation_service import ValidationService
 
-BASE = "https://cms.fillip.test"
-API = "/api/integrations/blogs"
+BASE = "https://www.filliptechnologies.com/api/integrations/blogs"
+API_PATH = "/api/integrations/blogs"
 
 
 def _settings(**overrides) -> Settings:
     values = dict(
         cms_mode="live",
         fillip_cms_base_url=BASE,
-        fillip_cms_api_key="secret-key",
+        fillip_cms_api_key="test-placeholder-key",
         fillip_cms_timeout_seconds=5,
         _env_file=None,
     )
@@ -52,7 +54,7 @@ def _post(**overrides) -> dict:
         "title": "Hello World",
         "excerpt": "An intro.",
         "content": "<h2>Intro</h2><p>Body.</p>",
-        "featuredImage": "",
+        "featuredImage": "https://www.filliptechnologies.com/uploads/featured.png",
         "author": "Fillip Technologies",
         "publishedAt": "2026-12-15T00:00:00.000Z",
         "updatedAt": "2026-12-15T00:00:00.000Z",
@@ -65,29 +67,117 @@ def _post(**overrides) -> dict:
             "keywords": "nextjs, seo",
         },
         "published": False,
-        "url": f"https://site.test/blog/hello-world",
+        "url": "https://www.filliptechnologies.com/blog/hello-world",
     }
     post.update(overrides)
     return post
 
 
-def _client(handler, *, sleep=None) -> FillipNextjsCMSClient:
+def _blog(**overrides) -> Blog:
+    values = dict(
+        title="Hello World",
+        slug="hello-world",
+        body_markdown="# Hello\n\nA body.",
+    )
+    values.update(overrides)
+    return Blog(**values)
+
+
+def _client(handler, *, settings: Settings | None = None, sleep=None) -> FillipNextjsCMSClient:
     return FillipNextjsCMSClient(
-        _settings(),
+        settings or _settings(),
         transport=httpx.MockTransport(handler),
         sleep=sleep,
     )
 
 
-def test_create_blog_is_a_draft_with_html_content() -> None:
+def test_base_url_endpoint_construction_and_bearer_auth() -> None:
+    async def scenario() -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.method == "GET" and request.url.path == API_PATH:
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "count": 0,
+                        "total": 0,
+                        "page": 1,
+                        "limit": 20,
+                        "has_more": False,
+                        "posts": [],
+                    },
+                )
+            if request.method == "GET":
+                return httpx.Response(200, json={"ok": True, "post": _post()})
+            if request.method == "POST" and request.url.path.endswith("/publish"):
+                return httpx.Response(200, json={"ok": True, "post": _post(published=True)})
+            if request.method == "POST" and request.url.path.endswith("/upload"):
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "url": "https://www.filliptechnologies.com/uploads/a.png"},
+                )
+            if request.method == "POST":
+                return httpx.Response(201, json={"ok": True, "post": _post()})
+            if request.method == "PATCH":
+                return httpx.Response(200, json={"ok": True, "post": _post()})
+            if request.method == "DELETE":
+                return httpx.Response(200, json={"ok": True, "slug": "hello-world"})
+            raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+        client = _client(handler)
+        await client.list_blogs()
+        await client.get_blog("hello-world")
+        await client.create_blog(_blog())
+        await client.update_blog("hello-world", {"title": "Changed"})
+        await client.publish_blog("hello-world")
+        await client.delete_blog("hello-world")
+        await client.upload_media(
+            filename="a.png", content=b"png-bytes", mime_type="image/png"
+        )
+        await client.aclose()
+
+        expected = [
+            ("GET", BASE),
+            ("GET", f"{BASE}/hello-world"),
+            ("POST", BASE),
+            ("PATCH", f"{BASE}/hello-world"),
+            ("POST", f"{BASE}/hello-world/publish"),
+            ("DELETE", f"{BASE}/hello-world"),
+            ("POST", f"{BASE}/upload"),
+        ]
+        assert [
+            (r.method, str(r.url).split("?", 1)[0])
+            for r in requests
+        ] == expected
+        assert all(r.url.path.startswith(API_PATH) for r in requests)
+        assert all(str(r.url).count("/api/integrations/blogs") == 1 for r in requests)
+        assert all(r.url.path != f"{API_PATH}/" for r in requests)
+        assert all(
+            r.headers["authorization"] == "Bearer test-placeholder-key"
+            for r in requests
+        )
+        # JSON requests declare JSON; multipart upload lets httpx set the boundary.
+        for request in requests[2:5]:
+            assert request.headers["content-type"] == "application/json"
+        assert requests[-1].headers["content-type"].startswith(
+            "multipart/form-data; boundary="
+        )
+
+    asyncio.run(scenario())
+
+
+def test_create_blog_payload_uses_exact_fields_and_html_content() -> None:
     async def scenario() -> None:
         captured: dict = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured["method"] = request.method
-            captured["path"] = request.url.path
-            captured["auth"] = request.headers.get("authorization")
+            captured["url"] = str(request.url)
             captured["idempotency"] = request.headers.get("idempotency-key")
+            captured["content_type"] = request.headers.get("content-type")
             captured["payload"] = json.loads(request.content)
             return httpx.Response(201, json={"ok": True, "post": _post()})
 
@@ -96,18 +186,41 @@ def test_create_blog_is_a_draft_with_html_content() -> None:
             title="Hello World",
             slug="hello-world",
             body_markdown="# Hello\n\nA **bold** paragraph.",
-            content_format="markdown",
+            excerpt="An intro.",
+            featured_image="https://www.filliptechnologies.com/uploads/featured.png",
+            author_name="Fillip Technologies",
+            category="Web Development",
+            tags=["nextjs", "seo"],
+            reading_time="5 min",
+            meta_title="Hello World SEO",
+            meta_description="SEO description",
+            seo_keywords="nextjs, seo",
+            published_at=datetime(2026, 12, 15, tzinfo=timezone.utc),
+            updated_at=datetime(2026, 12, 16, 12, 30, tzinfo=timezone.utc),
         )
         created = await client.create_blog(blog, idempotency_key="create-1")
 
         assert captured["method"] == "POST"
-        assert captured["path"] == API
-        assert captured["auth"] == "Bearer secret-key"
+        assert captured["url"] == BASE
         assert captured["idempotency"] == "create-1"
-        assert captured["payload"]["published"] is False
-        assert captured["payload"]["content"] == (
-            "<h1>Hello</h1>\n<p>A <strong>bold</strong> paragraph.</p>"
-        )
+        assert captured["content_type"] == "application/json"
+        assert captured["payload"] == {
+            "title": "Hello World",
+            "slug": "hello-world",
+            "content": "<h1>Hello</h1>\n<p>A <strong>bold</strong> paragraph.</p>",
+            "excerpt": "An intro.",
+            "featuredImage": "https://www.filliptechnologies.com/uploads/featured.png",
+            "author": "Fillip Technologies",
+            "category": "Web Development",
+            "tags": ["nextjs", "seo"],
+            "readingTime": "5 min",
+            "publishedAt": "2026-12-15T00:00:00Z",
+            "updatedAt": "2026-12-16T12:30:00Z",
+            "seoTitle": "Hello World SEO",
+            "seoDescription": "SEO description",
+            "seoKeywords": "nextjs, seo",
+            "published": False,
+        }
         assert created.slug == "hello-world"
         assert created.simulated is False
         assert created.status == "draft"
@@ -116,12 +229,107 @@ def test_create_blog_is_a_draft_with_html_content() -> None:
     asyncio.run(scenario())
 
 
-def test_list_blogs_pagination_and_filters() -> None:
+def test_full_post_response_mapping_and_get_by_slug() -> None:
     async def scenario() -> None:
-        captured: dict = {}
+        seen: dict = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
-            captured["params"] = dict(request.url.params)
+            seen["method"] = request.method
+            seen["url"] = str(request.url)
+            return httpx.Response(200, json={"ok": True, "post": _post(published=True)})
+
+        client = _client(handler)
+        blog = await client.get_blog("hello-world")
+
+        assert seen == {
+            "method": "GET",
+            "url": f"{BASE}/hello-world",
+        }
+        assert blog.id == "hello-world"
+        assert blog.title == "Hello World"
+        assert blog.slug == "hello-world"
+        assert blog.excerpt == "An intro."
+        assert blog.body_markdown == "<h2>Intro</h2><p>Body.</p>"
+        assert blog.content_format == "html"
+        assert blog.featured_image == "https://www.filliptechnologies.com/uploads/featured.png"
+        assert blog.author_name == "Fillip Technologies"
+        assert blog.category == "Web Development"
+        assert blog.tags == ["nextjs", "seo"]
+        assert blog.reading_time == "5 min"
+        assert blog.meta_title == "Hello World"
+        assert blog.meta_description == "An intro."
+        assert blog.seo_keywords == "nextjs, seo"
+        assert blog.published_at is not None
+        assert blog.updated_at is not None
+        assert blog.status == "published"
+        assert blog.url == "https://www.filliptechnologies.com/blog/hello-world"
+        assert blog.simulated is False
+        await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_list_response_mapping_handles_missing_optional_fields() -> None:
+    async def scenario() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "count": 2,
+                    "total": 2,
+                    "page": 1,
+                    "limit": 20,
+                    "has_more": False,
+                    "posts": [
+                        {
+                            "slug": "published-post",
+                            "title": "Published Post",
+                            "excerpt": "Summary",
+                            "featuredImage": "https://www.filliptechnologies.com/uploads/p.png",
+                            "author": "Fillip",
+                            "category": "AI",
+                            "readingTime": "4 min",
+                            "published": True,
+                            "publishedAt": "2026-12-15T00:00:00.000Z",
+                            "updatedAt": "2026-12-16T00:00:00.000Z",
+                        },
+                        {
+                            "slug": "draft-post",
+                            "title": "Draft Post",
+                            "published": False,
+                        },
+                    ],
+                },
+            )
+
+        client = _client(handler)
+        page = await client.list_blogs()
+        assert page.total == 2
+        assert page.limit == 20
+        assert page.offset == 0
+        assert [item.slug for item in page.items] == ["published-post", "draft-post"]
+        first = page.items[0]
+        assert first.id == "published-post"
+        assert first.status == "published"
+        assert first.category == "AI"
+        assert first.published_at is not None
+        assert first.url == ""
+        assert first.simulated is False
+        # List response content/tags/seo/url are absent; Blog schema still validates.
+        assert page.items[1].status == "draft"
+        assert page.items[1].category == ""
+        await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_list_pagination_published_filter_and_max_limit() -> None:
+    async def scenario() -> None:
+        captured: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(dict(request.url.params))
             return httpx.Response(
                 200,
                 json={
@@ -135,7 +343,6 @@ def test_list_blogs_pagination_and_filters() -> None:
                         {
                             "slug": "hello-world",
                             "title": "Hello World",
-                            "excerpt": "An intro.",
                             "category": "Web Development",
                             "published": True,
                             "publishedAt": "2026-12-15T00:00:00.000Z",
@@ -147,64 +354,82 @@ def test_list_blogs_pagination_and_filters() -> None:
 
         client = _client(handler)
         page = await client.list_blogs(status="published", limit=3, offset=3)
-        assert captured["params"] == {"page": "2", "limit": "3", "published": "true"}
+        assert captured[-1] == {"page": "2", "limit": "3", "published": "true"}
         assert page.total == 7
         assert page.limit == 3
         assert page.offset == 3
         assert page.items[0].slug == "hello-world"
         assert page.items[0].status == "published"
-        assert page.items[0].simulated is False
+
+        await client.list_blogs(published=False, page=2, limit=500)
+        assert captured[-1] == {"page": "2", "limit": "200", "published": "false"}
         await client.aclose()
 
     asyncio.run(scenario())
 
 
-def test_get_blog_by_slug_preserves_html() -> None:
+def test_list_rejects_unrepresentable_legacy_offset_without_request() -> None:
     async def scenario() -> None:
-        seen: dict = {}
-
         def handler(request: httpx.Request) -> httpx.Response:
-            seen["path"] = request.url.path
-            html = "<h2>Intro</h2><ul><li>One</li></ul><blockquote>Quote</blockquote>"
-            return httpx.Response(200, json={"ok": True, "post": _post(content=html)})
+            raise AssertionError("no request should be made for an invalid offset")
 
         client = _client(handler)
-        blog = await client.get_blog("hello-world")
-        assert seen["path"] == f"{API}/hello-world"
-        assert blog.body_markdown == (
-            "<h2>Intro</h2><ul><li>One</li></ul><blockquote>Quote</blockquote>"
-        )
-        assert blog.content_format == "html"
-        assert blog.meta_title == "Hello World"
-        assert blog.seo_keywords == "nextjs, seo"
-        assert blog.reading_time == "5 min"
+        with pytest.raises(CMSRequestError, match="page/limit"):
+            await client.list_blogs(limit=3, offset=5)
+        with pytest.raises(CMSRequestError, match="Conflicting page"):
+            await client.list_blogs(limit=3, offset=3, page=1)
         await client.aclose()
 
     asyncio.run(scenario())
 
 
-def test_partial_update_only_sends_requested_fields() -> None:
+def test_partial_update_patch_mapping_and_restrictions() -> None:
     async def scenario() -> None:
         captured: dict = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured["method"] = request.method
+            captured["url"] = str(request.url)
             captured["payload"] = json.loads(request.content)
-            post = _post(content="<h2>Updated</h2><p>New body.</p>", title="Untouched")
-            return httpx.Response(200, json={"ok": True, "post": post})
+            return httpx.Response(
+                200, json={"ok": True, "post": _post(title="Untouched")}
+            )
 
         client = _client(handler)
         updated = await client.update_blog(
             "hello-world",
-            {"body_markdown": "<h2>Updated</h2><p>New body.</p>", "tags": ["a", "b"]},
+            {
+                "body_markdown": "# Updated",
+                "tags": ["a", "b"],
+                "meta_title": "SEO Title",
+            },
         )
         assert captured["method"] == "PATCH"
+        assert captured["url"] == f"{BASE}/hello-world"
         assert captured["payload"] == {
-            "content": "<h2>Updated</h2><p>New body.</p>",
+            "content": "<h1>Updated</h1>",
             "tags": ["a", "b"],
+            "seoTitle": "SEO Title",
         }
         assert "title" not in captured["payload"]
         assert updated.title == "Untouched"
+        await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_update_rejects_slug_published_and_server_owned_fields() -> None:
+    async def scenario() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("no request should be made")
+
+        client = _client(handler)
+        with pytest.raises(CMSRequestError, match="cannot be updated"):
+            await client.update_blog("hello-world", {"status": "published"})
+        with pytest.raises(CMSRequestError, match="cannot be updated"):
+            await client.update_blog("hello-world", {"published": True})
+        with pytest.raises(CMSRequestError, match="does not allow changing a post slug"):
+            await client.update_blog("hello-world", {"slug": "new-slug"})
         await client.aclose()
 
     asyncio.run(scenario())
@@ -215,24 +440,63 @@ def test_publish_and_unpublish() -> None:
         seen: list[dict] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
             seen.append(
-                {"path": request.url.path, "payload": json.loads(request.content)}
+                {
+                    "method": request.method,
+                    "url": str(request.url),
+                    "payload": payload,
+                }
             )
-            published = json.loads(request.content)["published"]
-            post = _post(published=published)
-            return httpx.Response(200, json={"ok": True, "post": post})
+            published = payload["published"]
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "post": _post(
+                        published=published,
+                        url=(
+                            "https://www.filliptechnologies.com/blog/hello-world"
+                            if published
+                            else ""
+                        ),
+                    ),
+                },
+            )
 
         client = _client(handler)
         published = await client.publish_blog("hello-world", published=True)
         unpublish = await client.publish_blog("hello-world", published=False)
 
-        assert seen[0]["path"] == f"{API}/hello-world/publish"
-        assert seen[0]["payload"] == {"published": True}
+        assert seen[0] == {
+            "method": "POST",
+            "url": f"{BASE}/hello-world/publish",
+            "payload": {"published": True},
+        }
+        assert seen[1]["url"] == f"{BASE}/hello-world/publish"
         assert seen[1]["payload"] == {"published": False}
         assert published.status == "published"
         assert published.simulated is False
         assert published.cms_mode == "live"
         assert unpublish.status == "unpublished"
+        await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_delete_live_client_uses_delete_slug() -> None:
+    async def scenario() -> None:
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["method"] = request.method
+            seen["url"] = str(request.url)
+            return httpx.Response(200, json={"ok": True})
+
+        client = _client(handler)
+        slug = await client.delete_blog("hello-world")
+        assert seen == {"method": "DELETE", "url": f"{BASE}/hello-world"}
+        assert slug == "hello-world"
         await client.aclose()
 
     asyncio.run(scenario())
@@ -274,40 +538,146 @@ def test_delete_tool_requires_confirmation(runtime: Runtime) -> None:
     asyncio.run(scenario())
 
 
-def test_duplicate_slug_is_a_conflict() -> None:
+@pytest.mark.parametrize(
+    ("filename", "mime_type", "expected_mime"),
+    [
+        ("image.png", "image/png", "image/png"),
+        ("image.jpg", "image/jpeg", "image/jpeg"),
+        ("image.jpeg", "image/jpg", "image/jpeg"),
+        ("image.webp", "image/webp", "image/webp"),
+        ("image.gif", "image/gif", "image/gif"),
+        ("image.avif", "image/avif", "image/avif"),
+    ],
+)
+def test_image_upload_multipart_file_field(
+    filename: str, mime_type: str, expected_mime: str
+) -> None:
     async def scenario() -> None:
+        captured: dict = {}
+
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(409, json={"error": 'A blog with slug "x" already exists.'})
+            captured["method"] = request.method
+            captured["url"] = str(request.url)
+            captured["content_type"] = request.headers.get("content-type", "")
+            captured["body"] = request.content
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "url": "https://www.filliptechnologies.com/uploads/image-hosted.png",
+                },
+            )
 
         client = _client(handler)
-        with pytest.raises(CMSConflictError, match="already exists"):
-            await client.create_blog(Blog(title="X", slug="x"))
+        asset = await client.upload_media(
+            filename=filename,
+            content=b"image-data",
+            mime_type=mime_type,
+            alt_text="Alt text",
+        )
+        assert captured["method"] == "POST"
+        assert captured["url"] == f"{BASE}/upload"
+        assert captured["content_type"].startswith("multipart/form-data; boundary=")
+        body = captured["body"]
+        assert b'name="file"' in body
+        assert f'filename="{filename}"'.encode() in body
+        assert expected_mime.encode() in body
+        assert b"image-data" in body
+        assert asset.url == "https://www.filliptechnologies.com/uploads/image-hosted.png"
+        assert asset.mime_type == expected_mime
+        assert asset.file_size_bytes == len(b"image-data")
+        assert asset.alt_text == "Alt text"
+        assert asset.simulated is False
         await client.aclose()
 
     asyncio.run(scenario())
 
 
-def test_missing_blog_is_not_found() -> None:
+def test_image_upload_validates_format_size_and_response() -> None:
     async def scenario() -> None:
+        calls = {"count": 0}
+
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(404, json={"error": "Unknown blog"})
+            calls["count"] += 1
+            return httpx.Response(200, json={"ok": True, "url": "https://www.filliptechnologies.com/uploads/x.png"})
 
         client = _client(handler)
-        with pytest.raises(CMSNotFoundError):
-            await client.get_blog("missing")
+        with pytest.raises(CMSValidationError, match="Unsupported image format"):
+            await client.upload_media(
+                filename="file.svg", content=b"<svg/>", mime_type="image/svg+xml"
+            )
+        with pytest.raises(CMSValidationError, match="empty"):
+            await client.upload_media(
+                filename="image.png", content=b"", mime_type="image/png"
+            )
+        with pytest.raises(CMSValidationError, match="too large"):
+            await client.upload_media(
+                filename="big.png",
+                content=b"x" * (5 * 1024 * 1024 + 1),
+                mime_type="image/png",
+            )
+        assert calls["count"] == 0
+
+        # Exactly 5 MB is accepted.
+        asset = await client.upload_media(
+            filename="limit.png",
+            content=b"x" * (5 * 1024 * 1024),
+            mime_type="image/png",
+        )
+        assert asset.url.endswith("x.png")
+        assert calls["count"] == 1
         await client.aclose()
 
     asyncio.run(scenario())
 
 
-def test_invalid_api_key_is_an_auth_error() -> None:
+def test_image_upload_missing_url_is_an_error() -> None:
     async def scenario() -> None:
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(401, json={"error": "Invalid API key"})
+            return httpx.Response(200, json={"ok": True})
 
         client = _client(handler)
-        with pytest.raises(CMSAuthError, match="FILLIP_CMS_API_KEY"):
-            await client.list_blogs()
+        with pytest.raises(CMSRequestError, match="hosted image url"):
+            await client.upload_media(
+                filename="image.png", content=b"data", mime_type="image/png"
+            )
+        await client.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("status", "exception", "message"),
+    [
+        (400, CMSValidationError, "HTTP 400"),
+        (401, CMSAuthError, "rejected authentication"),
+        (404, CMSNotFoundError, "HTTP 404"),
+        (409, CMSConflictError, "already exists"),
+        (413, CMSValidationError, "too large"),
+        (415, CMSValidationError, "unsupported image format"),
+        (422, CMSValidationError, "validation error"),
+        (429, CMSRateLimitError, "HTTP 429"),
+        (500, CMSRequestError, "HTTP 500"),
+        (503, CMSRequestError, "503"),
+    ],
+)
+def test_error_status_mapping(status: int, exception: type[Exception], message: str) -> None:
+    async def scenario() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                status,
+                headers={"Retry-After": "2"} if status == 429 else None,
+                json={"error": "already exists" if status == 409 else "detail"},
+            )
+
+        client = _client(
+            handler,
+            settings=_settings(fillip_cms_max_retries=0),
+        )
+        with pytest.raises(exception, match=message) as exc_info:
+            await client.get_blog("hello-world")
+        if status == 429:
+            assert exc_info.value.retry_after == 2  # type: ignore[attr-defined]
         await client.aclose()
 
     asyncio.run(scenario())
@@ -339,39 +709,33 @@ def test_rate_limit_respects_retry_after() -> None:
     asyncio.run(scenario())
 
 
-def test_rate_limit_without_retries_raises() -> None:
+def test_minimal_list_response_shape_is_supported() -> None:
     async def scenario() -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
-                429, headers={"Retry-After": "30"}, json={"error": "rate limited"}
+                200,
+                json={
+                    "ok": True,
+                    "count": 1,
+                    "total": 1,
+                    "page": 1,
+                    "limit": 20,
+                    "has_more": False,
+                    "posts": [{"slug": "only-slug", "title": "Only Slug", "published": False}],
+                },
             )
 
-        client = FillipNextjsCMSClient(
-            _settings(fillip_cms_max_retries=0),
-            transport=httpx.MockTransport(handler),
-        )
-        with pytest.raises(CMSRateLimitError) as excinfo:
-            await client.get_blog("hello-world")
-        assert excinfo.value.retry_after == 30
-        await client.aclose()
-
-    asyncio.run(scenario())
-
-
-def test_network_timeout_is_explicit() -> None:
-    async def scenario() -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            raise httpx.ReadTimeout("timed out", request=request)
-
         client = _client(handler)
-        with pytest.raises(CMSRequestError, match="timed out"):
-            await client.get_blog("hello-world")
+        page = await client.list_blogs()
+        assert page.total == 1
+        assert page.items[0].slug == "only-slug"
+        assert page.items[0].url == ""
         await client.aclose()
 
     asyncio.run(scenario())
 
 
-def test_invalid_json_response_is_explicit() -> None:
+def test_non_json_response_is_explicit() -> None:
     async def scenario() -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, text="<html>not json</html>")
@@ -384,30 +748,80 @@ def test_invalid_json_response_is_explicit() -> None:
     asyncio.run(scenario())
 
 
-def test_live_mode_never_falls_back_to_mock() -> None:
+def test_timeout_does_not_automatically_retry_mutating_requests() -> None:
     async def scenario() -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(500, text="upstream failed")
+        calls = {"count": 0}
 
-        client = _client(handler)
-        assert client.mode == "live"
-        with pytest.raises(CMSRequestError, match="HTTP 500"):
-            await client.get_blog("hello-world")
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["count"] += 1
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        client = _client(
+            handler,
+            settings=_settings(fillip_cms_max_retries=3),
+        )
+        with pytest.raises(CMSRequestError, match="timed out") as exc_info:
+            await client.create_blog(_blog())
+        assert calls["count"] == 1
+        assert "may have been processed" in str(exc_info.value)
         await client.aclose()
 
     asyncio.run(scenario())
 
 
-def test_live_image_upload_is_reported_as_blocked() -> None:
+def test_errors_never_expose_the_api_key() -> None:
     async def scenario() -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            raise AssertionError("upload_media must not make a request")
+        secret = "very-secret-placeholder-key"
+        settings = _settings(fillip_cms_api_key=secret, fillip_cms_max_retries=0)
 
-        client = _client(handler)
-        with pytest.raises(ConfigurationRequiredError, match="admin_session"):
-            await client.upload_media(
+        for status in (401, 500, 503):
+            def handler(request: httpx.Request, code: int = status) -> httpx.Response:
+                # Simulate an upstream that echoes the credential back.
+                return httpx.Response(
+                    code,
+                    json={"error": f"upstream rejected Bearer {secret}"},
+                )
+
+            client = _client(handler, settings=settings)
+            with pytest.raises(FillipError) as exc_info:
+                await client.get_blog("hello-world")
+            assert secret not in str(exc_info.value)
+            await client.aclose()
+
+        def ok_false_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"ok": False, "error": f"invalid Bearer {secret}"},
+            )
+
+        envelope = _client(ok_false_handler, settings=settings)
+        with pytest.raises(FillipError) as exc_info:
+            await envelope.get_blog("hello-world")
+        assert secret not in str(exc_info.value)
+        with pytest.raises(FillipError) as exc_info:
+            await envelope.upload_media(
                 filename="image.png", content=b"data", mime_type="image/png"
             )
+        assert secret not in str(exc_info.value)
+        await envelope.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_base_url_trailing_slash_is_not_duplicated() -> None:
+    async def scenario() -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            return httpx.Response(200, json={"ok": True, "post": _post()})
+
+        client = _client(
+            handler,
+            settings=_settings(fillip_cms_base_url=f"{BASE}/"),
+        )
+        await client.get_blog("hello-world")
+        assert seen == [f"{BASE}/hello-world"]
         await client.aclose()
 
     asyncio.run(scenario())
@@ -441,19 +855,6 @@ def test_mock_mode_regression_create_publish_unpublish_delete(runtime: Runtime) 
     asyncio.run(scenario())
 
 
-def test_update_rejects_server_owned_fields() -> None:
-    async def scenario() -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            raise AssertionError("no request should be made")
-
-        client = _client(handler)
-        with pytest.raises(CMSRequestError, match="cannot be updated"):
-            await client.update_blog("hello-world", {"status": "published"})
-        await client.aclose()
-
-    asyncio.run(scenario())
-
-
 def test_blog_service_is_constructible_with_live_client() -> None:
     """The service can drive the live client without any mock fallback."""
     async def scenario() -> None:
@@ -464,7 +865,6 @@ def test_blog_service_is_constructible_with_live_client() -> None:
         cms = FillipNextjsCMSClient(
             settings, transport=httpx.MockTransport(handler)
         )
-        # A minimal service instance only needs the CMS and validation for create.
         service = BlogService(
             settings,
             cms,

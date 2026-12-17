@@ -47,6 +47,10 @@ class CMSRateLimitError(CMSRequestError):
         self.retry_after = retry_after
 
 
+class StorageError(FillipError):
+    """Raised when a local persistent store cannot be read or written."""
+
+
 class ContentValidationError(FillipError):
     """Raised when content fails validation before publishing."""
 

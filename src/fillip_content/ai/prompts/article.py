@@ -22,18 +22,27 @@ def build_prompt(
     category: str,
     target_word_count: int,
     language: str = "en",
+    description: str = "",
+    audience: str = "",
+    tone: str = "",
 ) -> str:
     outline = json.loads(outline_json)
-    return "\n".join(
+    parts = [
+        f"Company: {company_name}",
+        f"Company description: {company_description}",
+        f"Audience: {audience or 'business and technology decision makers'}",
+        f"Category: {category or 'Business Technology'}",
+        f"Language: {language}",
+        f"Primary keyword: {primary_keyword}",
+        f"Secondary keywords: {', '.join(secondary_keywords) or 'none'}",
+        f"Target word count: roughly {target_word_count} words (do not pad)",
+    ]
+    if description:
+        parts.append(f"Brief: {description}")
+    if tone:
+        parts.append(f"Tone: {tone}")
+    parts.extend(
         [
-            f"Company: {company_name}",
-            f"Company description: {company_description}",
-            f"Audience: business and technology decision makers",
-            f"Category: {category or 'Business Technology'}",
-            f"Language: {language}",
-            f"Primary keyword: {primary_keyword}",
-            f"Secondary keywords: {', '.join(secondary_keywords) or 'none'}",
-            f"Target word count: roughly {target_word_count} words (do not pad)",
             "Outline:",
             json.dumps(outline, ensure_ascii=False)[:8000],
             "Write the article:",
@@ -45,3 +54,4 @@ def build_prompt(
             "- If a source list is supplied in the outline, reference sources by name only.",
         ]
     )
+    return "\n".join(parts)

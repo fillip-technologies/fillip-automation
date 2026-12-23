@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
+from conftest import FakeClaude, article_body
 from mcp.server.mcpserver.exceptions import ToolError
 
 from fillip_content.config.settings import Settings
@@ -28,7 +29,7 @@ from fillip_content.errors import (
 )
 from fillip_content.integrations.cms.fillip_nextjs.client import FillipNextjsCMSClient
 from fillip_content.mcp.server import create_server
-from fillip_content.schemas.blog import Blog, BlogInput
+from fillip_content.schemas.blog import Blog, BlogInput, BlogPatch
 from fillip_content.services.blog_service import BlogService
 from fillip_content.services.validation_service import ValidationService
 
@@ -89,6 +90,111 @@ def _client(handler, *, settings: Settings | None = None, sleep=None) -> FillipN
         transport=httpx.MockTransport(handler),
         sleep=sleep,
     )
+
+
+def _strict_cms_handler(captures: list[dict]):
+    """Mimic the live CMS schema validation and draft/publish workflow in-memory.
+
+    Rejects explicit null values (the production HTTP 422 failure) and stores
+    all state in a local dict. No network request leaves httpx.MockTransport.
+    """
+    posts: dict[str, dict] = {}
+
+    def _post_from_create(slug: str, payload: dict) -> dict:
+        post = {
+            "slug": slug,
+            "title": payload.get("title", ""),
+            "excerpt": payload.get("excerpt", ""),
+            "content": payload.get("content", ""),
+            "featuredImage": payload.get("featuredImage", ""),
+            "author": payload.get("author", ""),
+            "category": payload.get("category", ""),
+            "tags": payload.get("tags", []),
+            "readingTime": payload.get("readingTime", ""),
+            "seo": {
+                "title": payload.get("seoTitle", ""),
+                "description": payload.get("seoDescription", ""),
+                "keywords": payload.get("seoKeywords", ""),
+            },
+            "published": bool(payload.get("published", False)),
+            "updatedAt": "2026-12-17T10:00:00.000Z",
+        }
+        if post["published"]:
+            post["publishedAt"] = "2026-12-17T10:00:00.000Z"
+            post["url"] = f"https://www.filliptechnologies.com/blog/{slug}"
+        return post
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content) if request.content else None
+        captures.append(
+            {"method": request.method, "path": request.url.path, "payload": payload}
+        )
+        if isinstance(payload, dict):
+            for key, value in payload.items():
+                if value is None:
+                    return httpx.Response(
+                        422,
+                        json={
+                            "error": f"{key}: Invalid input: expected string, "
+                            "received null"
+                        },
+                    )
+                if key in ("publishedAt", "updatedAt") and not isinstance(value, str):
+                    return httpx.Response(
+                        422,
+                        json={"error": f"{key}: Invalid input: expected string"},
+                    )
+        path = request.url.path
+        if request.method == "POST" and path == API_PATH:
+            slug = str(payload["slug"])
+            post = _post_from_create(slug, payload)
+            posts[slug] = post
+            return httpx.Response(201, json={"ok": True, "post": post})
+        if request.method == "GET":
+            slug = path.rsplit("/", 1)[-1]
+            if slug not in posts:
+                return httpx.Response(404, json={"error": "not found"})
+            return httpx.Response(200, json={"ok": True, "post": posts[slug]})
+        if request.method == "PATCH":
+            slug = path.rsplit("/", 1)[-1]
+            post = posts[slug]
+            field_map = {
+                "title": "title",
+                "excerpt": "excerpt",
+                "content": "content",
+                "featuredImage": "featuredImage",
+                "author": "author",
+                "category": "category",
+                "tags": "tags",
+                "readingTime": "readingTime",
+                "seoTitle": ("seo", "title"),
+                "seoDescription": ("seo", "description"),
+                "seoKeywords": ("seo", "keywords"),
+            }
+            for key, value in payload.items():
+                target = field_map.get(key)
+                if isinstance(target, tuple):
+                    post[target[0]][target[1]] = value
+                elif target:
+                    post[target] = value
+            post["updatedAt"] = "2026-12-17T11:00:00.000Z"
+            return httpx.Response(200, json={"ok": True, "post": post})
+        if request.method == "POST" and path.endswith("/publish"):
+            slug = path.split("/")[-2]
+            post = posts[slug]
+            published = bool(payload.get("published"))
+            post["published"] = published
+            if published:
+                post["publishedAt"] = "2026-12-17T12:00:00.000Z"
+                post["updatedAt"] = "2026-12-17T12:00:00.000Z"
+                post["url"] = f"https://www.filliptechnologies.com/blog/{slug}"
+            else:
+                post.pop("publishedAt", None)
+                post["url"] = ""
+            return httpx.Response(200, json={"ok": True, "post": post})
+        raise AssertionError(f"unexpected request {request.method} {path}")
+
+    return handler
 
 
 def test_base_url_endpoint_construction_and_bearer_auth() -> None:
@@ -214,13 +320,15 @@ def test_create_blog_payload_uses_exact_fields_and_html_content() -> None:
             "category": "Web Development",
             "tags": ["nextjs", "seo"],
             "readingTime": "5 min",
-            "publishedAt": "2026-12-15T00:00:00Z",
-            "updatedAt": "2026-12-16T12:30:00Z",
             "seoTitle": "Hello World SEO",
             "seoDescription": "SEO description",
             "seoKeywords": "nextjs, seo",
             "published": False,
         }
+        # Server-owned timestamps are never sent on create, even when present
+        # on the internal model.
+        assert "publishedAt" not in captured["payload"]
+        assert "updatedAt" not in captured["payload"]
         assert created.slug == "hello-world"
         assert created.simulated is False
         assert created.status == "draft"
@@ -856,7 +964,6 @@ def test_mock_mode_regression_create_publish_unpublish_delete(runtime: Runtime) 
 
 
 def test_blog_service_is_constructible_with_live_client() -> None:
-    """The service can drive the live client without any mock fallback."""
     async def scenario() -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(201, json={"ok": True, "post": _post()})

@@ -207,6 +207,9 @@ class BlogService:
         research_summary: str = "",
         key_points: list[str] | None = None,
         language: str | None = None,
+        description: str = "",
+        audience: str = "",
+        tone: str = "",
     ) -> BlogOutline:
         prompt = outline_prompt.build_prompt(
             topic=topic,
@@ -219,6 +222,9 @@ class BlogService:
             category=category,
             target_word_count=target_word_count,
             language=language or self.settings.default_language,
+            description=description,
+            audience=audience,
+            tone=tone,
         )
         claude = self._claude_factory()
         outline = await claude.generate_json(
@@ -246,6 +252,9 @@ class BlogService:
         category: str = "",
         target_word_count: int = 1200,
         language: str | None = None,
+        description: str = "",
+        audience: str = "",
+        tone: str = "",
     ) -> ArticleDraft:
         prompt = article_prompt.build_prompt(
             company_name=self.settings.company_name,
@@ -256,6 +265,9 @@ class BlogService:
             category=category or outline.title,
             target_word_count=target_word_count,
             language=language or self.settings.default_language,
+            description=description,
+            audience=audience,
+            tone=tone,
         )
         claude = self._claude_factory()
         article = await claude.generate_json(
@@ -276,6 +288,9 @@ class BlogService:
         self,
         *,
         topic: str,
+        description: str = "",
+        audience: str = "",
+        tone: str = "",
         category: str = "",
         publish: bool = False,
         generate_image: bool = True,
@@ -288,6 +303,9 @@ class BlogService:
             raise ContentValidationError("A blog topic is required.")
         target_word_count = max(300, min(int(target_word_count), 5000))
         language = language or self.settings.default_language
+        description = (description or "").strip()
+        audience = (audience or "").strip()
+        tone = (tone or "").strip()
         category = category.strip() or (
             self.settings.category_list[0] if self.settings.category_list else ""
         )
@@ -312,6 +330,9 @@ class BlogService:
             research_summary=research.summary,
             key_points=research.key_points,
             language=language,
+            description=description,
+            audience=audience,
+            tone=tone,
         )
         steps.append("outline")
 
@@ -322,6 +343,9 @@ class BlogService:
             category=category,
             target_word_count=target_word_count,
             language=language,
+            description=description,
+            audience=audience,
+            tone=tone,
         )
         steps.append("article")
 

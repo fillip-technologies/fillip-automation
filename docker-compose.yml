@@ -1,18 +1,170 @@
+# Production-oriented coordinated deployment for Fillip AI Blog Manager.
+#
+#   docker compose up -d --build
+#   docker compose down
+#
+# Configure server-side secrets in .env first (copy from .env.example). The
+# production defaults enforce APP_ENV=production, AI_PROVIDER=claude, CMS_MODE=live
+# and SOCIAL_MODE=live. For explicit local development/mock mode use:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
-  fillip-blog-mcp:
-    build: .
-    image: fillip-blog-mcp:0.1
+  dashboard:
+    build:
+      context: .
+      target: dashboard
+    image: fillip-blog-manager-dashboard:latest
     env_file:
       - .env
     environment:
-      CMS_MODE: ${CMS_MODE:-mock}
-      MCP_TRANSPORT: ${MCP_TRANSPORT:-stdio}
-      MCP_HOST: ${MCP_HOST:-0.0.0.0}
+      FILLIP_HOME: /app
+      # Base compose is always a production posture (live CMS/social + Claude);
+      # local development must use docker-compose.dev.yml explicitly.
+      APP_ENV: production
+      DASHBOARD_HOST: 0.0.0.0
+      DASHBOARD_PORT: "8100"
       MOCK_CMS_PATH: /app/data/mock_cms.json
-    stdin_open: true
-    tty: false
+      # Polling is owned exclusively by the scheduler service.
+      AUTOMATION_POLL_SECONDS: "0"
+      DISABLE_BACKGROUND_POLLING: "1"
+    expose:
+      - "8100"
     volumes:
-      - ./data:/app/data
-    # Only needed when MCP_TRANSPORT=streamable-http.
+      - fillip_data:/app/data
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,sys,urllib.request; p=os.environ.get('DASHBOARD_PORT','8100'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{p}/api/ready', timeout=3).status==200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+    networks:
+      - fillip_net
+
+  mcp:
+    build:
+      context: .
+      target: mcp
+    image: fillip-blog-manager-mcp:latest
+    env_file:
+      - .env
+    environment:
+      FILLIP_HOME: /app
+      APP_ENV: production
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8000"
+      MOCK_CMS_PATH: /app/data/mock_cms.json
+      # Polling is owned exclusively by the scheduler service.
+      AUTOMATION_POLL_SECONDS: "0"
+      DISABLE_BACKGROUND_POLLING: "1"
+    command: ["--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8000"]
+    expose:
+      - "8000"
     ports:
-      - "8000:8000"
+      # Bound to localhost by default; change MCP_HTTP_BIND only if external
+      # MCP clients need network access.
+      - "${MCP_HTTP_BIND:-127.0.0.1}:${MCP_HTTP_PORT:-8000}:8000"
+    volumes:
+      - fillip_data:/app/data
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,socket; port=int(os.environ.get('MCP_PORT','8000')); s=socket.create_connection(('127.0.0.1',port),2); s.close()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging
+    networks:
+      - fillip_net
+
+  scheduler:
+    build:
+      context: .
+      target: scheduler
+    image: fillip-blog-manager-scheduler:latest
+    env_file:
+      - .env
+    environment:
+      FILLIP_HOME: /app
+      APP_ENV: production
+      MOCK_CMS_PATH: /app/data/mock_cms.json
+      SCHEDULER_HEARTBEAT_PATH: /tmp/scheduler_heartbeat
+      # The scheduler reads SCHEDULER_POLL_SECONDS (default 60) for the compose
+      # deployment; dashboard-managed settings can still override polling.
+      AUTOMATION_POLL_SECONDS: "${SCHEDULER_POLL_SECONDS:-60}"
+      DISABLE_BACKGROUND_POLLING: "0"
+    volumes:
+      - fillip_data:/app/data
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,sys,time; p=os.environ.get('SCHEDULER_HEARTBEAT_PATH','/tmp/scheduler_heartbeat'); sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<120 else 1)",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+    networks:
+      - fillip_net
+
+  frontend:
+    build:
+      context: .
+      target: frontend
+    image: fillip-blog-manager-frontend:latest
+    ports:
+      - "${FRONTEND_PORT:-8080}:80"
+    depends_on:
+      dashboard:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 10s
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+    networks:
+      - fillip_net
+
+networks:
+  fillip_net:
+    driver: bridge
+
+volumes:
+  fillip_data:
+    name: fillip_blog_manager_data

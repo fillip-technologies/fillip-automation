@@ -299,3 +299,16 @@ def test_gemini_schema_is_inlined_and_compacted() -> None:
     assert "$ref" not in json.dumps(schema)
     assert schema["type"] == "object"
     assert "name" in schema["properties"]
+
+
+# ----------------------------------------------------------------------- Settings
+
+
+def test_magnificent_configured_property_no_attribute_error() -> None:
+    """Regression test for magnific_configured/magnificent_configured mismatch."""
+    settings = _settings(ai_provider="claude")
+    # This should not raise AttributeError
+    assert settings.magnificent_configured is False
+    # startup_warnings() internally accesses magnificent_configured
+    warnings = settings.startup_warnings()
+    assert any("Magnific" in w for w in warnings)

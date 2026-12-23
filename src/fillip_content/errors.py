@@ -81,3 +81,26 @@ class SocialRateLimitError(SocialError):
 
 class SocialRequestError(SocialError):
     """Raised when a social platform request fails for any other reason."""
+
+class AuthError(FillipError):
+    """Base class for administrator authentication/authorization failures."""
+
+
+class InvalidCredentialsError(AuthError):
+    """Raised when a login identifier or password is incorrect."""
+
+
+class AuthLockedError(AuthError):
+    """Raised when repeated failed logins temporarily lock an account/key."""
+
+    def __init__(self, message: str, retry_after: int = 60) -> None:
+        super().__init__(message)
+        self.retry_after = max(1, int(retry_after))
+
+
+class AdminValidationError(AuthError):
+    """Raised when an administrator account operation is invalid."""
+
+
+class DatabaseUnavailableError(FillipError):
+    """Raised when the MySQL database cannot be reached or queried."""

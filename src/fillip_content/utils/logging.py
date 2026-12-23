@@ -12,7 +12,17 @@ import logging
 import sys
 from datetime import datetime, timezone
 
+from fillip_content.utils.redaction import collect_secret_values
+
 _CONFIGURED = False
+
+
+def _redact(message: str) -> str:
+    text = str(message or "")
+    for secret in collect_secret_values():
+        if secret and secret in text:
+            text = text.replace(secret, "[redacted]")
+    return text
 
 _RESERVED = {
     "name",
@@ -51,16 +61,28 @@ class JsonFormatter(logging.Formatter):
             ).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _redact(record.getMessage()),
         }
         for key, value in record.__dict__.items():
             if key in _RESERVED or key.startswith("_"):
                 continue
-            if isinstance(value, (str, int, float, bool)) or value is None:
+            if isinstance(value, str):
+                payload[key] = _redact(value)
+            elif isinstance(value, (int, float, bool)) or value is None:
                 payload[key] = value
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = _redact(self.formatException(record.exc_info))
         return json.dumps(payload, ensure_ascii=False, default=str)
+
+    def formatException(self, ei) -> str:  # noqa: N802 - logging API
+        return _redact(super().formatException(ei))
+
+
+class TextFormatter(logging.Formatter):
+    """Human-readable formatter that strips configured credentials."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact(super().format(record))
 
 
 def configure_logging(level: str = "INFO", log_format: str = "text") -> None:
@@ -72,7 +94,7 @@ def configure_logging(level: str = "INFO", log_format: str = "text") -> None:
         handler.setFormatter(JsonFormatter())
     else:
         handler.setFormatter(
-            logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+            TextFormatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
         )
     root = logging.getLogger()
     root.handlers.clear()

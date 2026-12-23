@@ -12,6 +12,7 @@ from fillip_content.schemas.analytics import PerformanceInsight
 from fillip_content.schemas.blog import ArticleDraft, BlogOutline, FAQItem, OutlineSection
 from fillip_content.schemas.common import EditorialReview, ResearchInsights
 from fillip_content.schemas.seo import KeywordResearch, SeoMetadata
+from fillip_content.schemas.seo_optimizer import SeoOptimizationDraft
 from fillip_content.schemas.social import SocialCopy
 
 TOPIC = "AI automation for small business"
@@ -153,6 +154,43 @@ def default_responses() -> dict[type, Any]:
             "issues": ["Add one concrete example to the implementation section."],
             "suggestions": ["Consider a short checklist before the FAQ."],
         },
+        SeoOptimizationDraft: {
+            "title": TITLE,
+            "meta_title": TITLE,
+            "meta_description": (
+                "AI automation for small business helps teams cut repetitive work "
+                "and scale operations with low-risk workflows."
+            ),
+            "excerpt": (
+                "A practical guide to AI automation for small business, from choosing "
+                "a first workflow to measuring results."
+            ),
+            "slug_suggestion": "",
+            "focus_keyword": KEYWORD,
+            "secondary_keywords": ["business process automation", "ai workflow automation"],
+            "tags": ["AI automation", "business process automation", "SMB"],
+            "headings": [
+                "Where automation creates value",
+                "How to choose the first workflow",
+                "Implementation steps that reduce risk",
+                "Measuring results and scaling safely",
+            ],
+            "body_markdown": article_body(),
+            "content_gaps": ["Add one concrete rollout checklist."],
+            "internal_link_suggestions": [],
+            "faq": [
+                FAQItem(
+                    question="Is AI automation expensive for a small business?",
+                    answer="Start with a narrow pilot and scale with proven results.",
+                )
+            ],
+            "image_alt_text": "Team reviewing an AI automation workflow dashboard.",
+            "outdated_sections": [],
+            "change_summary": [
+                "Refreshed the title and meta description.",
+                "Improved headings and expanded the implementation section.",
+            ],
+        },
         SocialCopy: {
             "caption": (
                 "Practical AI automation for small businesses: start with one narrow "
@@ -188,6 +226,9 @@ class FakeClaude:
         if isinstance(value, schema):
             return value
         return schema.model_validate(value)
+
+    async def aclose(self) -> None:
+        return None
 
 
 @pytest.fixture

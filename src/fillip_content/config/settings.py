@@ -95,6 +95,21 @@ class Settings(BaseSettings):
     image_provider_api_key: SecretStr = SecretStr("")
     image_timeout_seconds: float = Field(default=60.0, gt=0)
     image_max_bytes: int = Field(default=8 * 1024 * 1024, ge=1024)
+    # The codebase historically named these fields `magnificent_*` while the
+    # documented environment variables are MAGNIFIC_API_KEY / MAGNIFIC_BASE_URL.
+    # Accept both spellings so existing configuration keeps working.
+    magnificent_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "magnificent_api_key", "MAGNIFIC_API_KEY", "MAGNIFICENT_API_KEY"
+        ),
+    )
+    magnificent_base_url: str = Field(
+        default="https://api.magnific.ai",
+        validation_alias=AliasChoices(
+            "magnificent_base_url", "MAGNIFIC_BASE_URL", "MAGNIFICENT_BASE_URL"
+        ),
+    )
 
     # OpenAI Images (optional; used when IMAGE_PROVIDER=openai)
     openai_api_key: SecretStr = SecretStr("")
@@ -140,6 +155,13 @@ class Settings(BaseSettings):
     # Automation scheduler (0 = poll loop off; due jobs still run on demand)
     automation_poll_seconds: int = Field(default=0, ge=0, le=86400)
     automation_max_attempts: int = Field(default=3, ge=1, le=10)
+    # Deployment guard: when true this process never runs the background poll
+    # loop even if automation_poll_seconds > 0 (used for dashboard/MCP
+    # containers where only the dedicated scheduler worker should poll).
+    disable_background_polling: bool = False
+    # Dedicated scheduler worker healthcheck heartbeat file (written by
+    # scripts/run_scheduler.py). Not used by the MCP server or dashboard.
+    scheduler_heartbeat_path: str = "/tmp/scheduler_heartbeat"
 
     # Blog file import and scheduled blog publishing
     blog_import_dir: str = "content/blogs"
@@ -147,6 +169,22 @@ class Settings(BaseSettings):
     # by default, or the temp directory in isolated tests).
     blog_import_store_path: str = ""
     blog_schedule_store_path: str = ""
+    # AI Autopilot runs/campaigns state and bounded work per scheduler cycle.
+    autopilot_store_path: str = ""
+    autopilot_batch_size: int = Field(default=2, ge=1, le=20)
+    # Dashboard-managed automation preferences (overridable in Settings).
+    autopilot_enabled: bool = True
+    autopilot_default_mode: Literal["auto_publish", "review_first"] = "review_first"
+    autopilot_default_frequency: Literal[
+        "daily", "alternate_days", "weekly", "custom"
+    ] = "daily"
+    autopilot_default_time: str = "09:00"
+    autopilot_max_campaign_posts: int = Field(default=50, ge=1, le=50)
+    # Dashboard-managed non-secret preferences live in this JSON store.
+    # Credentials are environment-only and are never stored here.
+    settings_store_path: str = ""
+    # SEO Optimizer history and in-progress optimization records.
+    seo_optimizer_store_path: str = ""
     # Default IANA timezone for naive scheduled_at values.
     scheduler_timezone: str = Field(
         default="Asia/Kolkata",
@@ -168,8 +206,28 @@ class Settings(BaseSettings):
     mcp_transport: Literal["stdio", "streamable-http"] = "stdio"
     mcp_host: str = "127.0.0.1"
     mcp_port: int = Field(default=8000, ge=1, le=65535)
+    cors_origins: str = ""
 
-    # Company profile
+    # Dashboard administrator authentication (MySQL-backed). Credentials are
+    # server-side only and never sent to browser bundles.
+    mysql_host: str = "127.0.0.1"
+    mysql_port: int = Field(default=3306, ge=1, le=65535)
+    mysql_database: str = ""
+    mysql_user: str = ""
+    mysql_password: SecretStr = SecretStr("")
+    mysql_pool_size: int = Field(default=5, ge=1, le=20)
+    mysql_connect_timeout_seconds: int = Field(default=5, ge=1, le=60)
+    # Optional first-time bootstrap only when the admins table is empty.
+    initial_admin_email: str = ""
+    initial_admin_username: str = ""
+    initial_admin_password: SecretStr = SecretStr("")
+    initial_admin_display_name: str = ""
+    admin_cookie_secure: bool = False
+    admin_session_ttl_seconds: int = Field(default=43200, ge=300, le=604800)
+    admin_login_max_attempts: int = Field(default=5, ge=1, le=50)
+    admin_lockout_seconds: int = Field(default=900, ge=30, le=86400)
+
+    # Content, SEO, research and publishing preferences (non-secret).
     company_name: str = "Fillip Technologies"
     company_description: str = (
         "Fillip Technologies is an IT solutions provider helping businesses through "
@@ -182,6 +240,15 @@ class Settings(BaseSettings):
     )
     company_author_name: str = "Fillip Technologies"
     company_website: str = ""
+    brand_voice: str = ""
+    target_audience: str = ""
+    content_guidelines: str = ""
+    seo_guidelines: str = ""
+    research_guidelines: str = ""
+    research_max_sources: int = Field(default=5, ge=1, le=10)
+    default_target_word_count: int = Field(default=1200, ge=300, le=5000)
+    default_category: str = ""
+    default_cms_destination: Literal["website"] = "website"
 
     @field_validator(
         "anthropic_model",
@@ -214,13 +281,30 @@ class Settings(BaseSettings):
         "blog_import_dir",
         "blog_import_store_path",
         "blog_schedule_store_path",
+        "autopilot_default_time",
+        "settings_store_path",
+        "seo_optimizer_store_path",
         "scheduler_timezone",
         "company_name",
         "company_description",
         "company_author_name",
         "company_website",
+        "brand_voice",
+        "target_audience",
+        "content_guidelines",
+        "seo_guidelines",
+        "research_guidelines",
+        "default_category",
+        "default_cms_destination",
         "default_language",
+        "mysql_host",
+        "mysql_database",
+        "mysql_user",
+        "initial_admin_email",
+        "initial_admin_username",
+        "initial_admin_display_name",
         "log_level",
+        "scheduler_heartbeat_path",
         mode="before",
     )
     @classmethod
@@ -232,6 +316,16 @@ class Settings(BaseSettings):
     def _lowercase_choice(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
 
+    @field_validator("autopilot_default_time")
+    @classmethod
+    def _validate_time_of_day(cls, value: str) -> str:
+        import re as _re
+
+        text = (value or "").strip()
+        if not _re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", text):
+            raise ValueError("must use 24-hour HH:MM format, for example 09:00")
+        return text
+
     @model_validator(mode="after")
     def _resolve_storage_paths(self) -> "Settings":
         """Make relative data paths independent of the process working directory."""
@@ -242,6 +336,9 @@ class Settings(BaseSettings):
             "blog_import_dir",
             "blog_import_store_path",
             "blog_schedule_store_path",
+            "autopilot_store_path",
+            "settings_store_path",
+            "seo_optimizer_store_path",
         ):
             value = getattr(self, name)
             if not value:
@@ -258,6 +355,9 @@ class Settings(BaseSettings):
         for name, filename in (
             ("blog_import_store_path", "blog_imports.json"),
             ("blog_schedule_store_path", "blog_schedules.json"),
+            ("autopilot_store_path", "autopilot.json"),
+            ("settings_store_path", "settings.json"),
+            ("seo_optimizer_store_path", "seo_optimizer.json"),
         ):
             if not getattr(self, name):
                 setattr(self, name, str((data_dir / filename).resolve()))
@@ -297,7 +397,13 @@ class Settings(BaseSettings):
             return False
         if self.image_provider_name == "openai":
             return bool(self.image_api_key)
+        if self.image_provider_name == "magnific":
+            return self.magnificent_configured
         return bool(self.image_provider_api_url)
+
+    @property
+    def magnificent_configured(self) -> bool:
+        return bool(self.magnificent_api_key.get_secret_value().strip())
 
     @property
     def cms_configured(self) -> bool:
@@ -400,6 +506,11 @@ class Settings(BaseSettings):
                 "No image provider configured: featured images are omitted unless "
                 "generate_featured_image is called directly."
             )
+        if not self.magnificent_configured:
+            warnings.append(
+                "No Magnific API key configured: featured image enhancement is "
+                "available when MAGNIFIC_API_KEY is set."
+            )
         if self.social_mode == "mock":
             warnings.append(
                 "SOCIAL_MODE=mock: social connections and publications are simulated "
@@ -433,6 +544,22 @@ class Settings(BaseSettings):
                 )
         return warnings
 
+    def validate_dashboard_database(self) -> None:
+        """Validate MySQL settings required by the dashboard authentication layer."""
+        missing = []
+        if not self.mysql_host.strip():
+            missing.append("MYSQL_HOST")
+        if not self.mysql_database.strip():
+            missing.append("MYSQL_DATABASE")
+        if not self.mysql_user.strip():
+            missing.append("MYSQL_USER")
+        if missing:
+            raise ConfigurationRequiredError(
+                "Dashboard authentication requires MySQL configuration: "
+                + ", ".join(missing)
+                + "."
+            )
+
     def validate_startup(self) -> None:
         """Fail fast on genuinely invalid configuration (never on optional keys)."""
         if self.app_env == "production":
@@ -445,6 +572,18 @@ class Settings(BaseSettings):
                 raise ConfigurationRequiredError(
                     "APP_ENV=production requires ANTHROPIC_API_KEY."
                 )
+            if self.cms_mode != "live":
+                raise ConfigurationRequiredError(
+                    "APP_ENV=production requires CMS_MODE=live. Mock CMS is "
+                    "development/test-only and is never used silently in production."
+                )
+            if self.social_mode != "live":
+                raise ConfigurationRequiredError(
+                    "APP_ENV=production requires SOCIAL_MODE=live. Mock social "
+                    "publishing is development/test-only and is never used silently "
+                    "in production."
+                )
+            self.validate_dashboard_database()
         if self.cms_mode == "live":
             missing = []
             if not self.fillip_cms_base_url:
@@ -460,14 +599,20 @@ class Settings(BaseSettings):
             raise ConfigurationRequiredError(
                 "RESEARCH_PROVIDER is set but RESEARCH_API_URL is missing."
             )
-        if self.image_provider_name == "openai" and not self.image_api_key:
+        if self.image_provider_name == "gemini" and not self.image_api_key:
             raise ConfigurationRequiredError(
                 "IMAGE_PROVIDER=openai requires OPENAI_API_KEY "
                 "(or IMAGE_PROVIDER_API_KEY)."
             )
+        if self.image_provider_name == "openai" and not self.openai_api_key:
+            raise ConfigurationRequiredError("OPENAI_API_KEY")
+        if self.image_provider_name == "magnific" and not self.magnificent_configured:
+            raise ConfigurationRequiredError(
+                "IMAGE_PROVIDER=magnific requires MAGNIFIC_API_KEY."
+            )
         if (
             self.image_provider_name
-            and self.image_provider_name != "openai"
+            and self.image_provider_name not in {"openai", "magnific", "gemini"}
             and not self.image_provider_api_url
         ):
             raise ConfigurationRequiredError(
@@ -480,5 +625,13 @@ class Settings(BaseSettings):
                 "META_APP_ID + META_APP_SECRET, "
                 "X_CLIENT_ID + X_CLIENT_SECRET, or "
                 "YOUTUBE_CLIENT_ID + YOUTUBE_CLIENT_SECRET. "
-                "Set them in .env or use SOCIAL_MODE=mock."
+                "Set them in .env or use SOCIAL_MODE=mock in development."
+            )
+        if (
+            self.app_env == "production"
+            and not self.social_token_key.get_secret_value().strip()
+        ):
+            raise ConfigurationRequiredError(
+                "APP_ENV=production requires SOCIAL_TOKEN_KEY (generate a Fernet "
+                "key once and keep it secret across restarts)."
             )

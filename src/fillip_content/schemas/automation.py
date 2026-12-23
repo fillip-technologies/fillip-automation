@@ -89,3 +89,6 @@ class ProcessDueResult(BaseModel):
     blogs_retried: int = 0
     schedule_ids: list[str] = Field(default_factory=list)
     blog_ids: list[str] = Field(default_factory=list)
+    autopilot_generated: int = 0
+    autopilot_scheduled: int = 0
+    autopilot_failed: int = 0

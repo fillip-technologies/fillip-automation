@@ -119,6 +119,8 @@ class BlogSummary(BaseModel):
     status: BlogStatus
     category: str = ""
     published_at: datetime | None = None
+    updated_at: datetime | None = None
+    created_at: datetime | None = None
     url: str = ""
     simulated: bool = False
 

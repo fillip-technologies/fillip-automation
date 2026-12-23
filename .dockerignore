@@ -5,8 +5,10 @@
 !.env.example
 data/
 .pytest_cache
+.ruff_cache
 __pycache__
 *.pyc
+*.pyo
 .venv
 venv
 plan.md
@@ -14,3 +16,9 @@ implementation.md
 PHASE1_PLAN.md
 tests/
 docs/
+dashboard/frontend/node_modules
+dashboard/frontend/dist
+**/__pycache__
+*.egg-info
+dist/
+build/

@@ -22,4 +22,13 @@ data/
 Thumbs.db
 .idea/
 .vscode/
+
+# Dashboard build artifacts
+dashboard/frontend/dist/
+dashboard/frontend/node_modules/
+dashboard/frontend/package-lock.json
+
+# Docker
+.dockerignore
 .ruff_cache
+dashboard/data/

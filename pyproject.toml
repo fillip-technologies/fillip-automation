@@ -18,9 +18,16 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
+dashboard = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.29.0",
+    "python-multipart>=0.0.6",
+    "python-dotenv>=1.0.0",
+]
 
 [project.scripts]
 fillip-blog-mcp = "fillip_content.main:main"
+fillip-dashboard = "dashboard.backend.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -184,6 +184,90 @@ class BlogScheduleService:
         )
         return BlogScheduleList(items=items, total=len(items))
 
+    async def reschedule_schedule(
+        self,
+        schedule_id: str,
+        scheduled_at: datetime | str,
+        *,
+        timezone_name: str = "",
+        now: datetime | None = None,
+    ) -> BlogSchedule:
+        """Change the scheduled time of an active or failed blog schedule."""
+        target_id = (schedule_id or "").strip()
+        if not target_id:
+            raise ContentValidationError("A schedule_id is required to reschedule.")
+        schedule = await self.store.get_schedule(target_id)
+        if schedule is None:
+            raise CMSNotFoundError(f"Blog schedule '{target_id}' was not found.")
+        if schedule.status not in ("scheduled", "failed"):
+            raise ContentValidationError(
+                f"Only scheduled or failed blog schedules can be rescheduled "
+                f"(schedule '{target_id}' is '{schedule.status}')."
+            )
+        tz_name, tz = self._resolve_timezone(timezone_name or schedule.timezone)
+        scheduled_utc = self._to_utc(scheduled_at, tz)
+        blog = await self.blog_service.get_blog(schedule.blog_id)
+        if blog.status == "published":
+            raise ContentValidationError(
+                f"Blog '{schedule.blog_id}' is already published and cannot be rescheduled."
+            )
+        moment = self._as_utc_moment(now)
+        updated = schedule.model_copy(
+            update={
+                "blog_title": blog.title or schedule.blog_title,
+                "blog_slug": blog.slug or schedule.blog_slug,
+                "scheduled_at": scheduled_utc,
+                "timezone": tz_name,
+                "status": "scheduled",
+                "attempts": 0,
+                "last_error": "",
+                "next_attempt_at": None,
+                "updated_at": moment,
+            }
+        )
+        saved = await self.store.save_schedule(updated)
+        log.info(
+            "Rescheduled blog %s to %s UTC (schedule %s)",
+            saved.blog_id,
+            scheduled_utc.isoformat(),
+            saved.id,
+        )
+        return saved
+
+    async def retry_schedule(
+        self, schedule_id: str, *, run_now: bool = True, now: datetime | None = None
+    ) -> BlogSchedule:
+        """Reset a failed blog schedule and optionally attempt it immediately."""
+        target_id = (schedule_id or "").strip()
+        if not target_id:
+            raise ContentValidationError("A schedule_id is required to retry.")
+        schedule = await self.store.get_schedule(target_id)
+        if schedule is None:
+            raise CMSNotFoundError(f"Blog schedule '{target_id}' was not found.")
+        if schedule.status != "failed":
+            raise ContentValidationError(
+                f"Only failed blog schedules can be retried "
+                f"(schedule '{target_id}' is '{schedule.status}')."
+            )
+        moment = self._as_utc_moment(now)
+        retried = schedule.model_copy(
+            update={
+                "status": "scheduled",
+                "scheduled_at": moment,
+                "attempts": 0,
+                "last_error": "",
+                "next_attempt_at": None,
+                "updated_at": moment,
+            }
+        )
+        saved = await self.store.save_schedule(retried)
+        if run_now:
+            await self.process_due(limit=25, now=moment)
+            latest = await self.store.get_schedule(saved.id)
+            if latest is not None:
+                return latest
+        return saved
+
     async def cancel_schedule(
         self, *, schedule_id: str = "", blog_id: str = ""
     ) -> BlogSchedule:

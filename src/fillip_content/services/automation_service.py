@@ -40,6 +40,7 @@ from fillip_content.services.social_service import SocialService
 from fillip_content.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from fillip_content.services.autopilot_service import AutopilotService
     from fillip_content.services.blog_schedule_service import BlogScheduleService
 
 log = get_logger("automation_service")
@@ -68,12 +69,14 @@ class AutomationService:
         social: SocialService,
         cms: CMSClient,
         blog_schedules: "BlogScheduleService | None" = None,
+        autopilot: "AutopilotService | None" = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.social = social
         self.cms = cms
         self.blog_schedules = blog_schedules
+        self.autopilot = autopilot
         self._poll_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------- rules
@@ -105,6 +108,45 @@ class AutomationService:
         )
         await self.store.save_automation(automation)
         log.info("Created automation %s (%s)", automation.id, automation.name)
+        return automation
+
+    async def _validate_automation(self, automation: Automation) -> None:
+        if not automation.name.strip():
+            raise ContentValidationError("An automation name is required.")
+        if not automation.targets:
+            raise ContentValidationError(
+                "An automation needs at least one target account."
+            )
+        if automation.mode == "automatic" and automation.interval_seconds <= 0:
+            raise ContentValidationError(
+                "Automatic automations require interval_seconds greater than 0."
+            )
+        for target in automation.targets:
+            account, _ = await self.store.get_account(target.account_id)
+            if account.platform != target.platform:
+                raise ContentValidationError(
+                    f"Target account {account.id} belongs to {account.platform}, "
+                    f"not {target.platform}."
+                )
+
+    async def update_automation(
+        self, automation_id: str, automation: Automation
+    ) -> Automation:
+        existing = await self.store.get_automation(automation_id)
+        await self._validate_automation(automation)
+        now = utcnow()
+        automation.id = existing.id
+        automation.created_at = existing.created_at
+        automation.updated_at = now
+        automation.last_run_at = existing.last_run_at
+        automation.last_status = existing.last_status
+        automation.next_run_at = (
+            _next_run(now, automation.interval_seconds, automation.timezone)
+            if automation.enabled and automation.mode == "automatic"
+            else None
+        )
+        await self.store.save_automation(automation)
+        log.info("Updated automation %s (%s)", automation.id, automation.name)
         return automation
 
     async def list_automations(
@@ -442,6 +484,12 @@ class AutomationService:
     ) -> ProcessDueResult:
         result = await self.process_due_posts(limit=limit)
         result.automations_run = await self.process_due_automations()
+        if self.autopilot is not None:
+            autopilot_result = await self.autopilot.process_due(limit=limit, now=now)
+            result.autopilot_generated += autopilot_result.posts_generated
+            result.autopilot_scheduled += autopilot_result.posts_scheduled
+            result.autopilot_failed += autopilot_result.posts_failed
+            result.messages.extend(autopilot_result.messages)
         if self.blog_schedules is not None:
             blog_result = await self.blog_schedules.process_due(
                 limit=limit, now=now
@@ -455,12 +503,21 @@ class AutomationService:
             result.schedule_ids.extend(blog_result.schedule_ids)
             result.blog_ids.extend(blog_result.blog_ids)
             result.messages.extend(blog_result.messages)
+        if self.autopilot is not None:
+            await self.autopilot.sync_campaigns(now=now)
         return result
 
     # ---------------------------------------------------------------- poll loop
 
     def start_polling(self) -> None:
         interval = self.settings.automation_poll_seconds
+        if getattr(self.settings, "disable_background_polling", False):
+            log.info(
+                "Background polling disabled in this process "
+                "(DISABLE_BACKGROUND_POLLING=1); due processing is handled by "
+                "the dedicated scheduler worker or on-demand requests."
+            )
+            return
         if interval <= 0 or (self._poll_task and not self._poll_task.done()):
             return
 

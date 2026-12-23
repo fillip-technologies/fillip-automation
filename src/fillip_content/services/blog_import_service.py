@@ -349,6 +349,167 @@ class BlogImportService:
         except ValueError:
             return path.name
 
+    # ------------------------------------------------------------ uploads (API)
+
+    _MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+
+    @staticmethod
+    def _safe_upload_name(filename: str) -> str:
+        raw = (filename or "").strip().replace("\\", "/")
+        name = Path(raw).name.strip()
+        if not name or name in (".", ".."):
+            raise ContentValidationError("An uploaded file needs a filename.")
+        if Path(name).suffix.lower() not in _SUPPORTED_EXTENSIONS:
+            raise ContentValidationError(
+                "Unsupported file type. Only .md and .txt files can be imported."
+            )
+        return name
+
+    def _decode_upload(self, filename: str, content: bytes) -> str:
+        if not content:
+            raise ContentValidationError(f"Uploaded file '{filename}' is empty.")
+        if len(content) > self._MAX_UPLOAD_BYTES:
+            raise ContentValidationError(
+                f"Uploaded file '{filename}' is too large "
+                f"(max {self._MAX_UPLOAD_BYTES // (1024 * 1024)} MB)."
+            )
+        try:
+            return content.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ContentValidationError(
+                f"File '{filename}' is not valid UTF-8 text."
+            ) from exc
+
+    def preview_uploaded_file(
+        self, filename: str, content: bytes
+    ) -> dict[str, Any]:
+        """Parse an uploaded file without saving anything to the CMS."""
+        name = self._safe_upload_name(filename)
+        text = self._decode_upload(name, content)
+        is_markdown = Path(name).suffix.lower() == ".md"
+        fields = parse_blog_document(text, path=Path(name), is_markdown=is_markdown)
+        return {
+            "filename": name,
+            "valid": True,
+            "size_bytes": len(content),
+            "title": fields.get("title", ""),
+            "excerpt": fields.get("excerpt", ""),
+            "category": fields.get("category", ""),
+            "tags": fields.get("tags", []),
+            "featured_image": fields.get("featured_image", ""),
+            "body_markdown": fields.get("body_markdown", ""),
+            "word_count": len(str(fields.get("body_markdown", "")).split()),
+            "errors": [],
+        }
+
+    async def preview_uploaded_file_with_duplicate(
+        self, filename: str, content: bytes
+    ) -> dict[str, Any]:
+        """Preview an upload and report whether the same file was imported."""
+        name = self._safe_upload_name(filename)
+        digest = hashlib.sha256(content).hexdigest()
+        preview = {
+            "filename": name,
+            "valid": False,
+            "size_bytes": len(content),
+            "title": "",
+            "excerpt": "",
+            "category": "",
+            "tags": [],
+            "featured_image": "",
+            "body_markdown": "",
+            "word_count": 0,
+            "errors": [],
+            "duplicate": False,
+            "existing_blog_id": "",
+            "existing_slug": "",
+        }
+        try:
+            parsed = self.preview_uploaded_file(name, content)
+            preview.update(parsed)
+            preview["valid"] = True
+        except (ContentValidationError, ValueError) as exc:
+            preview["errors"] = [str(exc)]
+            return preview
+        records = await self.store.list_imports()
+        existing = records.get(f"upload:{name.lower()}") or next(
+            (
+                record
+                for record in records.values()
+                if record.get("content_sha256") == digest
+            ),
+            None,
+        )
+        if existing:
+            preview["duplicate"] = True
+            preview["existing_blog_id"] = str(existing.get("blog_id", ""))
+            preview["existing_slug"] = str(existing.get("slug", ""))
+        return preview
+
+    async def import_uploaded_file(
+        self, filename: str, content: bytes
+    ) -> BlogFileImportResult:
+        """Import one uploaded .md/.txt file as a CMS draft (never publishes)."""
+        name = self._safe_upload_name(filename)
+        key = f"upload:{name.lower()}"
+        async with self._lock:
+            records = await self.store.list_imports()
+            digest = hashlib.sha256(content).hexdigest()
+            existing = records.get(key)
+            if existing is None:
+                existing = next(
+                    (
+                        record
+                        for record in records.values()
+                        if record.get("content_sha256") == digest
+                    ),
+                    None,
+                )
+            if existing:
+                return BlogFileImportResult(
+                    filename=name,
+                    blog_id=str(existing.get("blog_id", "")),
+                    slug=str(existing.get("slug", "")),
+                    status="skipped",
+                    warnings=[
+                        "This file was already imported; the existing draft was kept."
+                    ],
+                )
+            try:
+                text = self._decode_upload(name, content)
+                is_markdown = Path(name).suffix.lower() == ".md"
+                fields = parse_blog_document(
+                    text, path=Path(name), is_markdown=is_markdown
+                )
+                blog_input = BlogInput.model_validate(fields)
+                blog = await self.blog_service.save_draft(
+                    blog_input, idempotency_key=f"import-upload:{key}"
+                )
+            except FillipError as exc:
+                return BlogFileImportResult(
+                    filename=name, status="failed", errors=[str(exc)]
+                )
+            except ValueError as exc:
+                return BlogFileImportResult(
+                    filename=name,
+                    status="failed",
+                    errors=[f"Invalid blog content: {exc}"],
+                )
+            await self.store.record_import(
+                key,
+                filename=name,
+                blog_id=blog.id,
+                slug=blog.slug,
+                content_sha256=digest,
+            )
+            log.info("Imported uploaded %s as draft %s (%s)", name, blog.id, blog.slug)
+            return BlogFileImportResult(
+                filename=name,
+                blog_id=blog.id,
+                slug=blog.slug,
+                status="imported",
+            )
+
     async def import_files(
         self, files: list[str] | None = None, *, content_dir: str = ""
     ) -> ImportBlogFilesResult:

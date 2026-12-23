@@ -748,6 +748,133 @@ class SocialService:
         )
         return updated
 
+    async def retry_failed_post(self, post_id: str) -> SocialPost:
+        """Retry publishing one failed social post using its stored content."""
+        post = await self.store.get_post(post_id)
+        if post.status != "failed":
+            raise ContentValidationError(
+                f"Only failed social posts can be retried (status: {post.status})."
+            )
+        account, tokens = await self.store.get_account(post.account_id)
+        if account.platform != post.platform:
+            raise ContentValidationError(
+                f"Account {account.id} belongs to {account.platform}, not "
+                f"{post.platform}."
+            )
+        account, tokens = await self._fresh_credentials(account, tokens)
+        draft = SocialPostDraft(
+            platform=post.platform,
+            account_id=post.account_id,
+            caption=post.caption,
+            title=post.title,
+            description=post.description,
+            hashtags=[],
+            link="",
+            image_url=post.image_url,
+            video_url=post.video_url,
+        )
+        warnings = draft_warnings(draft)
+        if warnings:
+            raise ContentValidationError(
+                f"{get_limits(post.platform).label} post is not publishable: "
+                + " ".join(warnings)
+            )
+        try:
+            published = await self._client(post.platform).publish(
+                account=account, tokens=tokens, draft=draft
+            )
+        except SocialError as exc:
+            failed = post.model_copy(
+                update={
+                    "status": "failed",
+                    "error": str(exc),
+                    "attempts": post.attempts + 1,
+                    "updated_at": utcnow(),
+                }
+            )
+            await self.store.save_post(failed)
+            raise
+        updated = post.model_copy(
+            update={
+                "status": "published",
+                "external_post_id": published.external_post_id,
+                "url": published.url,
+                "simulated": published.simulated,
+                "error": "",
+                "next_attempt_at": None,
+                "published_at": utcnow(),
+                "updated_at": utcnow(),
+            }
+        )
+        await self.store.save_post(updated)
+        log.info(
+            "Retried %s post %s (%s)",
+            updated.platform,
+            updated.id,
+            "simulated" if updated.simulated else "live",
+        )
+        return updated
+
+    async def reschedule_scheduled_post(
+        self,
+        post_id: str,
+        scheduled_at: datetime | str,
+        *,
+        timezone_name: str = "",
+    ) -> SocialPost:
+        """Move a scheduled social post to a new future time (UTC stored)."""
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        post = await self.store.get_post(post_id)
+        if post.status != "scheduled":
+            raise ContentValidationError(
+                f"Only scheduled posts can be rescheduled (status: {post.status})."
+            )
+        tz_name = (
+            (timezone_name or "").strip()
+            or (self.settings.scheduler_timezone or "").strip()
+            or "UTC"
+        )
+        try:
+            tz = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ContentValidationError(
+                f"Unknown timezone '{tz_name}'. Use an IANA timezone such as UTC."
+            ) from exc
+        if isinstance(scheduled_at, str):
+            text = scheduled_at.strip()
+            if not text:
+                raise ContentValidationError("scheduled_at is required.")
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError as exc:
+                raise ContentValidationError(
+                    f"Invalid scheduled_at value '{scheduled_at}'."
+                ) from exc
+        elif isinstance(scheduled_at, datetime):
+            parsed = scheduled_at
+        else:
+            raise ContentValidationError("scheduled_at is required.")
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=tz)
+        moment_utc = parsed.astimezone(timezone.utc)
+        if moment_utc <= datetime.now(timezone.utc):
+            raise ContentValidationError(
+                "The new scheduled time must be in the future."
+            )
+        updated = post.model_copy(
+            update={
+                "scheduled_at": moment_utc,
+                "next_attempt_at": None,
+                "updated_at": utcnow(),
+            }
+        )
+        await self.store.save_post(updated)
+        log.info("Rescheduled %s post %s to %s", updated.platform, updated.id, moment_utc)
+        return updated
+
     async def cancel_scheduled_post(self, post_id: str) -> SocialPost:
         post = await self.store.get_post(post_id)
         if post.status != "scheduled":

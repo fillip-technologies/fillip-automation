@@ -23,6 +23,16 @@ class BlogImportStore(ExclusiveJsonStore):
             record = data["imports"].get(key)
         return dict(record) if isinstance(record, dict) else None
 
+    async def list_imports(self) -> dict[str, dict]:
+        async with self._exclusive():
+            data = self._read_data()
+            records = data["imports"]
+        return {
+            key: dict(record)
+            for key, record in records.items()
+            if isinstance(record, dict)
+        }
+
     async def record_import(
         self,
         key: str,

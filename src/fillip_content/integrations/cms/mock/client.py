@@ -194,6 +194,8 @@ class MockCMSClient(CMSClient):
                 status=record.get("status", "draft"),
                 category=record.get("category", ""),
                 published_at=record.get("published_at"),
+                updated_at=record.get("updated_at"),
+                created_at=record.get("created_at"),
                 url=record.get("url", ""),
                 simulated=True,
             )

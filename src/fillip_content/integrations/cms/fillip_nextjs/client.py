@@ -391,6 +391,8 @@ class FillipNextjsCMSClient(CMSClient):
                     status=blog.status,
                     category=blog.category,
                     published_at=blog.published_at,
+                    updated_at=blog.updated_at,
+                    created_at=blog.created_at,
                     url=blog.url,
                     simulated=False,
                 )

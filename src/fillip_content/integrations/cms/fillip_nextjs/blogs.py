@@ -77,13 +77,6 @@ def _keywords(blog: Blog) -> str:
     return ", ".join(seen)
 
 
-def _iso_datetime(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    parsed = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
 _HTML_HINT = re.compile(
     r"<\s*(h[1-6]|p|ul|ol|li|table|thead|tbody|tr|td|th|blockquote|img|a|div|"
     r"section|article|figure|figcaption|pre|code)\b",
@@ -108,25 +101,32 @@ def blog_payload(blog: Blog, *, published: bool = False) -> dict[str, Any]:
     """Exact body for `POST` on the Fillip CMS blogs base URL.
 
     New posts always default to `published: false`; the adapter never creates
-    an already-published post. Only documented fields are sent.
+    an already-published post. Only documented fields are sent, and optional
+    fields are omitted when unset instead of being sent as `null` or empty.
+    `publishedAt` and `updatedAt` are server-owned: the CMS assigns them on
+    create and rejects explicit nulls (HTTP 422).
     """
-    return {
+    payload: dict[str, Any] = {
         "title": blog.title,
         "slug": blog.slug,
         "content": content_html(blog),
+        "published": bool(published),
+    }
+    optional = {
         "excerpt": blog.excerpt,
         "featuredImage": blog.featured_image,
         "author": blog.author_name,
         "category": blog.category,
         "tags": _as_tags(blog.tags),
         "readingTime": blog.reading_time,
-        "publishedAt": _iso_datetime(blog.published_at),
-        "updatedAt": _iso_datetime(blog.updated_at),
         "seoTitle": blog.meta_title,
         "seoDescription": blog.meta_description,
         "seoKeywords": _keywords(blog),
-        "published": bool(published),
     }
+    for key, value in optional.items():
+        if value:
+            payload[key] = value
+    return payload
 
 
 def update_payload(fields: dict[str, Any]) -> dict[str, Any]:
@@ -226,6 +226,10 @@ def blog_from_response(
     content = data.get("content")
     if content is None:
         content = ""
+    seo_keywords = _as_keywords(seo.get("keywords") or data.get("seoKeywords"))
+    keyword_parts = [
+        part.strip() for part in seo_keywords.split(",") if part.strip()
+    ]
 
     record = {
         "id": str(data.get("id") or slug),
@@ -240,7 +244,9 @@ def blog_from_response(
         "featured_image": str(data.get("featuredImage") or ""),
         "meta_title": str(seo.get("title") or data.get("seoTitle") or ""),
         "meta_description": str(seo.get("description") or data.get("seoDescription") or ""),
-        "seo_keywords": _as_keywords(seo.get("keywords") or data.get("seoKeywords")),
+        "focus_keyword": keyword_parts[0] if keyword_parts else "",
+        "secondary_keywords": keyword_parts[1:],
+        "seo_keywords": seo_keywords,
         "reading_time": str(data.get("readingTime") or ""),
         "published_at": _parse_datetime(data.get("publishedAt")),
         "updated_at": _parse_datetime(data.get("updatedAt")),

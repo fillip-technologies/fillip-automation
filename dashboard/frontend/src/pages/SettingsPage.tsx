@@ -130,7 +130,7 @@ const GROUPS: GroupDef[] = [
       {
         key: "ai_provider",
         label: "AI provider",
-        type: "select",
+        type: "text",
         optionsKey: "ai_providers",
         helper:
           "Only the selected provider is used. If its credentials are missing, actions fail with a clear configuration error.",
@@ -138,7 +138,7 @@ const GROUPS: GroupDef[] = [
       {
         key: "anthropic_model",
         label: "Claude model",
-        type: "select",
+        type: "text",
         optionsKey: "ai_models",
         modelProvider: "claude",
       },
@@ -155,7 +155,7 @@ const GROUPS: GroupDef[] = [
       {
         key: "gemini_model",
         label: "Gemini model",
-        type: "select",
+        type: "text",
         optionsKey: "ai_models",
         modelProvider: "gemini",
       },
@@ -167,7 +167,7 @@ const GROUPS: GroupDef[] = [
       {
         key: "ollama_model",
         label: "Ollama model",
-        type: "select",
+        type: "text",
         optionsKey: "ai_models",
         modelProvider: "ollama",
       },
@@ -187,13 +187,13 @@ const GROUPS: GroupDef[] = [
       {
         key: "image_provider",
         label: "Image provider",
-        type: "select",
+        type: "text",
         optionsKey: "image_providers",
       },
       {
         key: "openai_image_model",
         label: "OpenAI image model",
-        type: "select",
+        type: "text",
         optionsKey: "image_models",
       },
       {
@@ -254,7 +254,7 @@ const GROUPS: GroupDef[] = [
       {
         key: "autopilot_default_mode",
         label: "Default campaign mode",
-        type: "select",
+        type: "text",
         optionsKey: "campaign_modes",
         helper:
           "Review First saves generated posts as drafts for approval; Auto Publish publishes on schedule.",
@@ -262,7 +262,7 @@ const GROUPS: GroupDef[] = [
       {
         key: "autopilot_default_frequency",
         label: "Default campaign frequency",
-        type: "select",
+        type: "text",
         optionsKey: "frequencies",
       },
       {
@@ -275,7 +275,7 @@ const GROUPS: GroupDef[] = [
       {
         key: "scheduler_timezone",
         label: "Default timezone",
-        type: "select",
+        type: "text",
         optionsKey: "timezones",
       },
       {

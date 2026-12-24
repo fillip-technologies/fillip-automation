@@ -371,6 +371,10 @@ export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState<GroupId>("ai")
   const [testResults, setTestResults] = useState<Record<string, any>>({})
   const [testingTarget, setTestingTarget] = useState("")
+  const [refreshingModels, setRefreshingModels] = useState("")
+  const [discoveredModels, setDiscoveredModels] = useState<Record<string, string[]>>(
+    {}
+  )
   const [saving, setSaving] = useState(false)
   const [resetting, setResetting] = useState(false)
 
@@ -583,6 +587,29 @@ export default function SettingsPage() {
       }))
     } finally {
       setTestingTarget("")
+    }
+  }
+
+  async function handleRefreshModels(
+    provider: string,
+    target: "ai" | "image"
+  ) {
+    const key = `${target}:${provider}`
+    if (refreshingModels === key) return
+    setRefreshingModels(key)
+    try {
+      const result = await api.settings.refreshModels({ provider, target })
+      const models: string[] = Array.isArray(result?.models) ? result.models : []
+      setDiscoveredModels((previous) => ({ ...previous, [key]: models }))
+      setNotice(
+        result?.message
+          ? `${provider} models: ${result.message}`
+          : `Refreshed ${provider} models.`
+      )
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setRefreshingModels("")
     }
   }
 
@@ -1012,41 +1039,113 @@ export default function SettingsPage() {
                           )}
                         </>
                       ) : (
-                        <Input
-                          id={`managed-${field.key}`}
-                          type={field.type === "number" ? "number" : "text"}
-                          step={field.type === "number" ? "any" : undefined}
-                          min={
-                            field.type === "number" && limit
-                              ? limit.min
-                              : undefined
-                          }
-                          max={
-                            field.type === "number" && limit
-                              ? limit.max
-                              : undefined
-                          }
-                          aria-label={field.label}
-                          value={form[field.key] ?? ""}
-                          placeholder={field.placeholder}
-                          onChange={(event) => {
-                            const raw = event.target.value
-                            const value =
-                              field.type === "number" && raw !== ""
-                                ? Number(raw)
-                                : raw
-                            setForm((previous) => ({
-                              ...previous,
-                              [field.key]: value,
-                            }))
-                          }}
-                          helperText={
-                            (field.helper ? `${field.helper} ` : "") +
-                            (limit
-                              ? `Allowed range: ${limit.min}-${limit.max}.`
-                              : "")
-                          }
-                        />
+                        <div className="flex items-end gap-2">
+                          {(field.optionsKey === "ai_models" ||
+                            field.optionsKey === "image_models") && (
+                            <>
+                              <datalist id={`models-${field.key}`}>
+                                {[...new Set([
+                                  ...(discoveredModels[
+                                    `${field.optionsKey === "ai_models"
+                                      ? "ai"
+                                      : "image"}:${
+                                      field.modelProvider || "openai"
+                                    }`
+                                  ] || []),
+                                  String(form[field.key] ?? ""),
+                                ])].map((model) => (
+                                  <option key={model} value={model} />
+                                ))}
+                              </datalist>
+                              <Input
+                                id={`managed-${field.key}`}
+                                type="text"
+                                list={`models-${field.key}`}
+                                aria-label={field.label}
+                                value={form[field.key] ?? ""}
+                                placeholder={field.placeholder}
+                                onChange={(event) => {
+                                  const raw = event.target.value
+                                  setForm((previous) => ({
+                                    ...previous,
+                                    [field.key]: raw,
+                                  }))
+                                }}
+                                helperText={
+                                  (field.helper ? `${field.helper} ` : "") +
+                                  "Enter any valid model ID for the selected provider."
+                                }
+                              />
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  handleRefreshModels(
+                                    field.modelProvider || "openai",
+                                    field.optionsKey === "ai_models"
+                                      ? "ai"
+                                      : "image"
+                                  )
+                                }
+                                disabled={
+                                  refreshingModels ===
+                                  `${field.optionsKey === "ai_models" ? "ai" : "image"}:${
+                                    field.modelProvider || "openai"
+                                  }`
+                                }
+                                title="Refresh models from provider"
+                              >
+                                {refreshingModels ===
+                                `${field.optionsKey === "ai_models" ? "ai" : "image"}:${
+                                  field.modelProvider || "openai"
+                                }` ? (
+                                  <RefreshCw className="w-3 h-3 animate-spin mr-1" />
+                                ) : (
+                                  <RefreshCw className="w-3 h-3 mr-1" />
+                                )}
+                                Discover
+                              </Button>
+                            </>
+                          )}
+                          {!(field.optionsKey === "ai_models" ||
+                            field.optionsKey === "image_models") && (
+                            <Input
+                              id={`managed-${field.key}`}
+                              type={field.type === "number" ? "number" : "text"}
+                              step={field.type === "number" ? "any" : undefined}
+                              min={
+                                field.type === "number" && limit
+                                  ? limit.min
+                                  : undefined
+                              }
+                              max={
+                                field.type === "number" && limit
+                                  ? limit.max
+                                  : undefined
+                              }
+                              aria-label={field.label}
+                              value={form[field.key] ?? ""}
+                              placeholder={field.placeholder}
+                              onChange={(event) => {
+                                const raw = event.target.value
+                                const value =
+                                  field.type === "number" && raw !== ""
+                                    ? Number(raw)
+                                    : raw
+                                setForm((previous) => ({
+                                  ...previous,
+                                  [field.key]: value,
+                                }))
+                              }}
+                              helperText={
+                                (field.helper ? `${field.helper} ` : "") +
+                                (limit
+                                  ? `Allowed range: ${limit.min}-${limit.max}.`
+                                  : "")
+                              }
+                            />
+                          )}
+                        </div>
                       )}
                     </div>
                   )

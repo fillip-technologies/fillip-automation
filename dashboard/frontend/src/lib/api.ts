@@ -510,6 +510,15 @@ export const api = {
         body: JSON.stringify(data),
         timeoutMs: 60000,
       }),
+    refreshModels: (data: {
+      provider: string
+      target: "ai" | "image"
+    }) =>
+      request<any>("/settings/refresh-models", {
+        method: "POST",
+        body: JSON.stringify(data),
+        timeoutMs: 60000,
+      }),
     connections: () => request<any>("/settings/connections", { retries: 1 }),
   },
 

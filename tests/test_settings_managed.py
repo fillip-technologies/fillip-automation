@@ -6,17 +6,21 @@ only non-secret preferences.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import FakeClaude
 from fastapi.testclient import TestClient
 
-from conftest import FakeClaude
 from dashboard.backend.api.server import create_app
+from fillip_content.ai.factory import build_ai_provider
 from fillip_content.config.settings import _PROJECT_ROOT, Settings
 from fillip_content.container import Runtime
+from fillip_content.mcp.server import create_server
 from fillip_content.services.settings_service import ConnectionCheck
 
 SECRET = "sk-super-secret-value-12345"
@@ -137,6 +141,13 @@ def test_managed_settings_content_and_seo_preferences_apply_immediately(
         "company_author_name",
         "company_website",
         "company_categories",
+        "brand_voice",
+        "target_audience",
+        "content_guidelines",
+        "seo_guidelines",
+        "research_guidelines",
+        "research_max_sources",
+        "default_target_word_count",
     ]
     assert runtime.settings.default_language == "de"
     profile = runtime.settings.company_profile()
@@ -282,12 +293,13 @@ def test_managed_settings_validation_errors(client) -> None:
     )
     assert bad_reset.status_code == 422
 
-    # Unsupported models are refused; only configured/supported ones accepted.
-    bad_model = client.put(
-        "/api/settings/managed", json={"settings": {"anthropic_model": "not-a-model"}}
+    # Arbitrary model IDs are accepted at save time (no fixed allowlist);
+    # model suitability is validated by the provider connection test instead.
+    good_model = client.put(
+        "/api/settings/managed",
+        json={"settings": {"anthropic_model": "not-a-model-yet-released"}},
     )
-    assert bad_model.status_code == 422
-    assert "not a configured/supported model" in bad_model.json()["error"]["message"]
+    assert good_model.status_code == 200, good_model.text
 
     # A provider without credentials in the server env cannot be selected.
     unconfigured = client.put(
@@ -296,10 +308,12 @@ def test_managed_settings_validation_errors(client) -> None:
     assert unconfigured.status_code == 422
     assert "not configured" in unconfigured.json()["error"]["message"].lower()
 
-    # Nothing was persisted by the rejected requests.
+    # Nothing unexpected was persisted by the rejected requests; the arbitrary
+    # model was accepted and persisted.
     managed = client.get("/api/settings/managed").json()
     assert managed["values"]["autopilot_max_campaign_posts"] == 50
-    assert managed["store"]["overridden_settings"] == []
+    assert "not-a-model-yet-released" in managed["values"]["anthropic_model"]
+    assert "anthropic_model" in (managed["store"].get("overridden_settings") or [])
 
 
 def test_managed_settings_model_options_follow_configured_env(
@@ -499,3 +513,285 @@ def test_settings_mutations_require_admin_token_when_configured(tmp_path, monkey
         )
         assert update.status_code == 200, update.text
         assert runtime.settings.autopilot_default_mode == "auto_publish"
+
+
+def _gemini_settings(tmp_path, **overrides: Any) -> Settings:
+    values = {
+        "ai_provider": "gemini",
+        "gemini_api_key": "test-gemini-key-not-real",
+        "gemini_model": "gemini-env-value",
+        "anthropic_api_key": "test-ai-key-not-real",
+        "cms_mode": "mock",
+        "social_mode": "mock",
+        "mock_cms_path": str(tmp_path / "mock_cms.json"),
+        "mock_cms_base_url": "https://mock.fillip.local",
+        "social_store_path": str(tmp_path / "social.json"),
+        "social_token_key": "test-social-token-key",
+        "settings_store_path": str(tmp_path / "settings.json"),
+        "seo_optimizer_store_path": str(tmp_path / "seo_optimizer.json"),
+        "autopilot_store_path": str(tmp_path / "autopilot.json"),
+        "blog_import_store_path": str(tmp_path / "imports.json"),
+        "blog_schedule_store_path": str(tmp_path / "schedules.json"),
+        "blog_import_dir": str(tmp_path / "blogs"),
+        "scheduler_timezone": "UTC",
+        "automation_poll_seconds": 0,
+        "log_level": "WARNING",
+        "_env_file": None,
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def test_managed_settings_survive_config_service_restart_and_provider_uses_value(
+    tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "blogs").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+
+    # --- Save a dashboard setting (Gemini model) ---------------------------
+    runtime = Runtime(
+        _gemini_settings(tmp_path, gemini_model="gemini-1.0-pro"),
+        claude_factory=lambda: ConnectionFakeClaude(),
+    )
+    app = create_app(runtime=runtime)
+    with TestClient(app) as client:
+        res = client.put(
+            "/api/settings/managed",
+            json={"settings": {"gemini_model": "gemini-3.5-flash-lite"}},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["success"] is True
+        assert runtime.settings.gemini_model == "gemini-3.5-flash-lite"
+        described = client.get("/api/settings/managed")
+        assert described.status_code == 200
+        assert described.json()["values"]["gemini_model"] == "gemini-3.5-flash-lite"
+        assert described.json()["sources"]["gemini_model"] == "dashboard"
+
+    asyncio.run(runtime.aclose())
+
+    # --- Restart / recreate the backend configuration service -------------
+    restarted = Runtime(
+        _gemini_settings(tmp_path, gemini_model="gemini-1.0-pro"),
+        claude_factory=lambda: ConnectionFakeClaude(),
+    )
+    assert restarted.settings.gemini_model == "gemini-3.5-flash-lite"
+
+    # --- The actual provider uses the updated value -----------------------
+    provider = build_ai_provider(restarted.settings)
+    assert provider.model == "gemini-3.5-flash-lite"
+
+    # --- Dashboard override wins even when .env / env differs -------------
+    os.environ["GEMINI_MODEL"] = "gemini-env-different"
+    env_wins = Runtime(
+        _gemini_settings(tmp_path, gemini_model="gemini-env-different"),
+        claude_factory=lambda: ConnectionFakeClaude(),
+    )
+    assert env_wins.settings.gemini_model == "gemini-3.5-flash-lite"
+    del os.environ["GEMINI_MODEL"]
+
+    asyncio.run(restarted.aclose())
+    asyncio.run(env_wins.aclose())
+
+
+def test_each_adapter_receives_configured_model_id(tmp_path) -> None:
+    (tmp_path / "blogs").mkdir(parents=True, exist_ok=True)
+    # Claude text adapter
+    s = _settings(tmp_path, ai_provider="claude", anthropic_model="claude-future-model-99")
+    rt = Runtime(s, claude_factory=lambda: ConnectionFakeClaude())
+    provider = build_ai_provider(rt.settings)
+    assert provider.model == "claude-future-model-99"
+    asyncio.run(rt.aclose())
+
+    # Gemini text adapter
+    s2 = _gemini_settings(tmp_path, gemini_model="gemini-2.5-pro-preview")
+    rt2 = Runtime(s2, claude_factory=lambda: ConnectionFakeClaude())
+    provider2 = build_ai_provider(rt2.settings)
+    assert provider2.model == "gemini-2.5-pro-preview"
+    asyncio.run(rt2.aclose())
+
+    # OpenAI image adapter
+    from fillip_content.integrations.images.provider import build_image_provider
+
+    s3 = _settings(
+        tmp_path,
+        image_provider="openai",
+        openai_image_model="gpt-image-2",
+        openai_api_key="sk-test-not-real",
+    )
+    rt3 = Runtime(s3, claude_factory=lambda: ConnectionFakeClaude())
+    image_provider = build_image_provider(rt3.settings)
+    assert image_provider is not None
+    assert getattr(image_provider, "_model", None) == "gpt-image-2"
+    asyncio.run(rt3.aclose())
+
+
+def test_dashboard_image_model_persist_restart_provider_uses_value(
+    tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "blogs").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+    s = _settings(
+        tmp_path,
+        image_provider="openai",
+        openai_image_model="gpt-image-1",
+        openai_api_key="sk-test-not-real",
+    )
+    runtime = Runtime(s, claude_factory=lambda: ConnectionFakeClaude())
+    app = create_app(runtime=runtime)
+    with TestClient(app) as client:
+        res = client.put(
+            "/api/settings/managed",
+            json={"settings": {"openai_image_model": "gpt-image-2"}},
+        )
+        assert res.status_code == 200, res.text
+        assert runtime.settings.openai_image_model == "gpt-image-2"
+        described = client.get("/api/settings/managed").json()
+        assert described["values"]["openai_image_model"] == "gpt-image-2"
+        assert described["sources"]["openai_image_model"] == "dashboard"
+
+    asyncio.run(runtime.aclose())
+
+    # Restart / recreate the backend configuration service.
+    restarted = Runtime(
+        _settings(
+            tmp_path,
+            image_provider="openai",
+            openai_image_model="gpt-image-1",
+            openai_api_key="sk-test-not-real",
+        ),
+        claude_factory=lambda: ConnectionFakeClaude(),
+    )
+    assert restarted.settings.openai_image_model == "gpt-image-2"
+
+    # The actual image provider uses the updated model.
+    from fillip_content.integrations.images.provider import build_image_provider
+
+    image_provider = build_image_provider(restarted.settings)
+    assert getattr(image_provider, "_model", None) == "gpt-image-2"
+    asyncio.run(restarted.aclose())
+
+
+def test_model_discovery_returns_discovered_models(tmp_path, monkeypatch) -> None:
+    (tmp_path / "blogs").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+    s = _settings(
+        tmp_path,
+        ai_provider="claude",
+        anthropic_api_key=AI_KEY,
+        openai_api_key="sk-test-not-real",
+    )
+    runtime = Runtime(s, claude_factory=lambda: ConnectionFakeClaude())
+    service = runtime.settings_service
+
+    # Mock httpx.AsyncClient to return canned discovery responses.
+    import httpx
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, headers=None, **kwargs):
+            if "anthropic.com" in url:
+                return FakeResponse(
+                    200, {"data": [{"id": "claude-opus-4-5"}, {"id": "claude-sonnet-4-5"}]}
+                )
+            if "/v1/models" in url:
+                return FakeResponse(
+                    200, {"data": [{"id": "gpt-image-1"}, {"id": "gpt-image-2"}]}
+                )
+            return FakeResponse(404, {})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    ai_result = asyncio.run(service.refresh_models("claude", target="ai"))
+    assert ai_result["discovered"] is True
+    assert "claude-opus-4-5" in ai_result["models"]
+    assert "claude-sonnet-4-5" in ai_result["models"]
+
+    image_result = asyncio.run(service.refresh_models("openai", target="image"))
+    assert image_result["discovered"] is True
+    assert "gpt-image-2" in image_result["models"]
+
+    asyncio.run(runtime.aclose())
+
+
+def test_managed_settings_reset_restores_env_or_default_value(
+    tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "blogs").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+    runtime = Runtime(
+        _gemini_settings(tmp_path),
+        claude_factory=lambda: ConnectionFakeClaude(),
+    )
+    app = create_app(runtime=runtime)
+    with TestClient(app) as client:
+        client.put(
+            "/api/settings/managed",
+            json={"settings": {"gemini_model": "gemini-3.5-flash-lite"}},
+        )
+        assert runtime.settings.gemini_model == "gemini-3.5-flash-lite"
+        reset = client.put(
+            "/api/settings/managed",
+            json={"reset": ["gemini_model"]},
+        )
+        assert reset.status_code == 200, reset.text
+        assert runtime.settings.gemini_model == "gemini-env-value"
+
+
+def test_managed_settings_secrets_never_leak_in_api_or_logs(
+    tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "blogs").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+    runtime = Runtime(
+        _gemini_settings(tmp_path),
+        claude_factory=lambda: ConnectionFakeClaude(),
+    )
+    app = create_app(runtime=runtime)
+    with TestClient(app) as client:
+        for path in ("/api/settings/managed", "/api/settings/credential-status"):
+            res = client.get(path)
+            assert res.status_code == 200, (path, res.text)
+            text = res.text
+            assert GEMINI_KEY not in text
+            assert "test-gemini-key-not-real" not in text
+            assert SECRET not in text
+            assert AI_KEY not in text
+        body = client.get("/api/settings/managed").json()
+        assert "secrets" not in body["values"]
+        assert "secrets_configured" not in body
+        assert "runtime_secrets_configured" not in body
+
+
+def test_managed_settings_scheduler_and_mcp_consistent(tmp_path) -> None:
+    (tmp_path / "blogs").mkdir(parents=True, exist_ok=True)
+    runtime = Runtime(
+        _gemini_settings(
+            tmp_path,
+            scheduler_timezone="America/New_York",
+            automation_poll_seconds=30,
+        ),
+        claude_factory=lambda: ConnectionFakeClaude(),
+    )
+    # Dashboard API and MCP server share the same effective Runtime settings.
+    mcp = create_server(runtime=runtime)
+    assert mcp is not None
+    assert runtime.settings.scheduler_timezone == "America/New_York"
+    assert runtime.settings.automation_poll_seconds == 30
+    # MCP lifecycle wires the same runtime (scheduler polling honoured off/on).
+    asyncio.run(runtime.aclose())

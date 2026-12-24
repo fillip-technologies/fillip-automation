@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import math
+import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -212,6 +214,48 @@ class AdminAuthService:
     async def list_admins(self) -> list[AdminPublic]:
         records = await self._run(self.repository.list_admins)
         return [AdminPublic.from_record(record) for record in records]
+
+    async def authenticate_with_token(self, token: str) -> LoginResult | None:
+        """Validate ADMIN_TOKEN and create a session for a bootstrap administrator.
+
+        Used by dashboard API clients and the login endpoint when
+        ``ADMIN_TOKEN`` is set in the backend process environment. The token is
+        never returned or logged.
+        """
+        admin_token = os.environ.get("ADMIN_TOKEN", "").strip()
+        if not admin_token or not token or not hmac.compare_digest(token, admin_token):
+            return None
+
+        now = _utcnow()
+        admin = await self._run(self.repository.find_admin, "admin-token-admin")
+        if admin is None:
+            password_hash = await self._hash(secrets.token_urlsafe(32))
+            admin = await self._run(
+                self.repository.create_admin,
+                email="admin-token-admin@fillip.local",
+                username="admin-token-admin",
+                password_hash=password_hash,
+                display_name="Administrator",
+                now=now,
+            )
+        session_token = secrets.token_urlsafe(32)
+        expires_at = now + timedelta(seconds=self.session_ttl_seconds)
+        await self._run(
+            self.repository.create_session,
+            admin_id=admin.id,
+            token_hash=_token_hash(session_token),
+            created_at=now,
+            expires_at=expires_at,
+            ip_address="",
+            user_agent="dashboard-token-login",
+        )
+        refreshed = await self._run(self.repository.get_admin, admin.id)
+        return LoginResult(
+            token=session_token,
+            expires_at=expires_at,
+            ttl_seconds=self.session_ttl_seconds,
+            admin=AdminPublic.from_record(refreshed or admin),
+        )
 
     async def authenticate(
         self,

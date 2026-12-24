@@ -97,12 +97,13 @@ def test_health_and_validation_error_shape(client) -> None:
     assert body["error"]["code"] == "request_validation_error"
     assert body["detail"]
 
-    # With authentication middleware, non-public endpoints return 401 when not authenticated
+    # With no ADMIN_TOKEN the dashboard runs without token protection
+    # (local development), so a missing blog is a plain not-found error.
     missing = client.get("/api/blogs/does-not-exist")
-    assert missing.status_code == 401
+    assert missing.status_code == 404
     body = missing.json()
     assert body["success"] is False
-    assert body["error"]["code"] == "unauthorized"
+    assert body["error"]["code"] == "not_found"
 
 
 def test_blog_lifecycle_search_and_publish(client) -> None:

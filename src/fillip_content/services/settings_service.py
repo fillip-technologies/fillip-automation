@@ -465,6 +465,257 @@ class SettingsService:
                 models.append(cleaned)
         return models
 
+    # ------------------------------------------------------ model discovery
+
+    async def refresh_models(
+        self, provider: str, *, target: str = "ai"
+    ) -> dict[str, Any]:
+        """Discover available models from the provider API.
+
+        Provider base URLs and API keys are read only from the server
+        environment; nothing is ever sent to the browser. Returns a list of
+        model IDs plus a short status message. Manual model ID entry remains
+        supported even when discovery is unavailable.
+        """
+        target = (target or "ai").strip().lower()
+        if target not in {"ai", "image"}:
+            raise ContentValidationError(
+                "Unsupported model discovery target. Use 'ai' or 'image'."
+            )
+        provider = (provider or "").strip().lower()
+        settings = self.base
+        secret_values = _all_secret_values(settings)
+
+        def fail(message: str) -> dict[str, Any]:
+            return {
+                "provider": provider,
+                "target": target,
+                "models": [],
+                "discovered": False,
+                "message": _redact(message, secret_values),
+            }
+
+        try:
+            if target == "ai":
+                return await self._discover_ai_models(provider, settings, fail)
+            return await self._discover_image_models(provider, settings, fail)
+        except ContentValidationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - report safe error text
+            return fail(str(exc) or f"{type(exc).__name__} failed.")
+
+    async def _discover_ai_models(
+        self, provider: str, settings: Settings, fail: Any
+    ) -> dict[str, Any]:
+        if provider == "gemini":
+            if not settings.gemini_configured:
+                return fail(
+                    f"{PROVIDER_NOT_CONFIGURED_MESSAGE} Gemini requires "
+                    "GEMINI_API_KEY in the server .env."
+                )
+            url = (
+                settings.gemini_base_url.rstrip("/") + "/models"
+                + "?key=" + settings.gemini_api_key.get_secret_value().strip()
+            )
+            models = await self._fetch_json_model_names(url, "gemini")
+            return {
+                "provider": provider,
+                "target": "ai",
+                "models": models,
+                "discovered": True,
+                "message": (
+                    f"Discovered {len(models)} Gemini model(s)."
+                    if models
+                    else "No Gemini models discovered."
+                ),
+            }
+        if provider == "claude":
+            if not settings.claude_configured:
+                return fail(
+                    f"{PROVIDER_NOT_CONFIGURED_MESSAGE} Claude requires "
+                    "ANTHROPIC_API_KEY in the server .env."
+                )
+            models = await self._fetch_claude_models(settings)
+            return {
+                "provider": provider,
+                "target": "ai",
+                "models": models,
+                "discovered": bool(models),
+                "message": (
+                    f"Discovered {len(models)} Claude model(s)."
+                    if models
+                    else "Claude model discovery unavailable; enter a model ID manually."
+                ),
+            }
+        if provider == "ollama":
+            if not settings.ollama_base_url.strip():
+                return fail(
+                    f"{PROVIDER_NOT_CONFIGURED_MESSAGE} Ollama requires "
+                    "OLLAMA_BASE_URL in the server .env."
+                )
+            url = settings.ollama_base_url.rstrip("/") + "/api/tags"
+            models = await self._fetch_ollama_models(url)
+            return {
+                "provider": provider,
+                "target": "ai",
+                "models": models,
+                "discovered": bool(models),
+                "message": (
+                    f"Discovered {len(models)} Ollama model(s)."
+                    if models
+                    else "No Ollama models discovered."
+                ),
+            }
+        return fail(f"AI provider '{provider}' is not configured for discovery.")
+
+    async def _discover_image_models(
+        self, provider: str, settings: Settings, fail: Any
+    ) -> dict[str, Any]:
+        if provider == "openai":
+            if not _openai_image_key_configured(settings):
+                return fail(
+                    f"{PROVIDER_NOT_CONFIGURED_MESSAGE} OpenAI Images requires "
+                    "OPENAI_API_KEY in the server .env."
+                )
+            url = settings.openai_base_url.rstrip("/") + "/models"
+            headers = {
+                "Authorization": "Bearer " + settings.image_api_key,
+                "Accept": "application/json",
+            }
+            models = await self._fetch_openai_models(url, headers)
+            return {
+                "provider": provider,
+                "target": "image",
+                "models": models,
+                "discovered": bool(models),
+                "message": (
+                    f"Discovered {len(models)} OpenAI model(s)."
+                    if models
+                    else "No OpenAI models discovered; enter a model ID manually."
+                ),
+            }
+        if provider == "gemini":
+            if not settings.image_api_key:
+                return fail(
+                    f"{PROVIDER_NOT_CONFIGURED_MESSAGE} Gemini Images requires "
+                    "IMAGE_PROVIDER_API_KEY in the server .env."
+                )
+            return {
+                "provider": provider,
+                "target": "image",
+                "models": [],
+                "discovered": False,
+                "message": "Gemini image discovery is not supported; enter a model ID manually.",
+            }
+        if provider == "generic":
+            return {
+                "provider": provider,
+                "target": "image",
+                "models": [],
+                "discovered": False,
+                "message": "Generic endpoints do not publish a model list; enter a model ID manually.",
+            }
+        return fail(f"Image provider '{provider}' is not configured for discovery.")
+
+    async def _fetch_json_model_names(
+        self, url: str, provider: str
+    ) -> list[str]:
+        models: list[str] = []
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                response = await client.get(url)
+            if response.status_code >= 400:
+                return models
+            data = response.json()
+        except Exception:  # noqa: BLE001 - network failure tolerated during model discovery
+            return models
+        items = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return models
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name") or item.get("id") or item.get("model")
+            cleaned = str(name or "").strip()
+            if provider == "gemini" and cleaned.startswith("models/"):
+                cleaned = cleaned[len("models/") :]
+            if cleaned and cleaned not in models:
+                models.append(cleaned)
+        return models
+
+    async def _fetch_claude_models(self, settings: Settings) -> list[str]:
+        api_key = settings.anthropic_api_key.get_secret_value().strip()
+        if not api_key:
+            return []
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Accept": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                response = await client.get(
+                    "https://api.anthropic.com/v1/models", headers=headers
+                )
+            if response.status_code >= 400:
+                return []
+            data = response.json()
+        except Exception:  # noqa: BLE001 - network failure tolerated during model discovery
+            return []
+        models: list[str] = []
+        items = data.get("data") if isinstance(data, dict) else None
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    cleaned = str(item.get("id") or "").strip()
+                    if cleaned and cleaned not in models:
+                        models.append(cleaned)
+        return models
+
+    async def _fetch_ollama_models(self, url: str) -> list[str]:
+        models: list[str] = []
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                response = await client.get(url)
+            if response.status_code >= 400:
+                return models
+            data = response.json()
+        except Exception:  # noqa: BLE001 - network failure tolerated during model discovery
+            return models
+        items = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return models
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cleaned = str(item.get("name") or "").strip()
+            if cleaned and cleaned not in models:
+                models.append(cleaned)
+        return models
+
+    async def _fetch_openai_models(
+        self, url: str, headers: dict[str, str]
+    ) -> list[str]:
+        models: list[str] = []
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                response = await client.get(url, headers=headers)
+            if response.status_code >= 400:
+                return models
+            data = response.json()
+        except Exception:  # noqa: BLE001 - network failure tolerated during model discovery
+            return models
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return models
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cleaned = str(item.get("id") or "").strip()
+            if cleaned and cleaned not in models:
+                models.append(cleaned)
+        return models
+
     # ---------------------------------------------------------------- describe
 
     def describe(self) -> dict[str, Any]:
@@ -609,11 +860,9 @@ class SettingsService:
                     f"'{provider}' is not configured on this server."
                 )
             model = str(incoming[field] or "").strip()
-            supported = self._supported_ai_models(provider)
-            if model not in supported:
+            if not model:
                 raise ContentValidationError(
-                    f"Model '{model}' is not a configured/supported model for "
-                    f"{provider}. Available models: {', '.join(supported)}."
+                    f"Model for AI provider '{provider}' must not be empty."
                 )
         configured_image = {
             item["value"]
@@ -633,11 +882,9 @@ class SettingsService:
                     "configured on this server."
                 )
             model = str(incoming["openai_image_model"] or "").strip()
-            supported = self._supported_image_models()
-            if model not in supported:
+            if not model:
                 raise ContentValidationError(
-                    f"Image model '{model}' is not configured/supported. "
-                    f"Available models: {', '.join(supported)}."
+                    "OpenAI image model must not be empty."
                 )
 
     async def update(
@@ -1389,9 +1636,9 @@ class SettingsService:
 
     # ---------------------------------------------------------- encrypted credential management
 
-    def credential_status(self) -> dict[str, dict[str, Any]]:
+    async def credential_status(self) -> dict[str, dict[str, Any]]:
         """Get encrypted credential statuses without exposing values."""
-        store = get_credential_store()
+        store = self.store.credential_store
         state = self._saved_state()
         encrypted_creds = state.get("encrypted_credentials") or {}
         statuses: dict[str, dict[str, Any]] = {}
@@ -1416,7 +1663,9 @@ class SettingsService:
                 }
         return statuses
 
-    def update_credential(self, field: str, action: str, value: str | None = None) -> dict[str, Any]:
+    async def update_credential(
+        self, field: str, action: str, value: str | None = None
+    ) -> dict[str, Any]:
         """Add, replace, or remove an encrypted credential.
 
         Actions:
@@ -1424,26 +1673,22 @@ class SettingsService:
         - "replace": replace an existing credential (requires value)
         - "remove": remove a credential (requires confirmation)
 
-        Returns status dict with success/failure info.
+        Returns status dict with success/failure info. Plaintext values are
+        never logged or returned.
         """
         if field not in SECRET_FIELDS:
             return {"success": False, "error": f"'{field}' is not a credential field."}
 
-        store = get_credential_store()
+        store = self.store.credential_store
         state = self._saved_state()
         encrypted_creds = dict(state.get("encrypted_credentials") or {})
 
         if action == "remove":
             if field in encrypted_creds:
                 del encrypted_creds[field]
-                # Persist the change
-                new_state = dict(state)
-                new_state["encrypted_credentials"] = encrypted_creds
-                self.store.save_state(new_state)
-                self.store.save_encrypted_credentials(encrypted_creds)
+                await self.store.save_encrypted_credentials(encrypted_creds)
                 return {"success": True, "action": "removed", "field": field}
-            else:
-                return {"success": False, "error": f"'{field}' was not configured."}
+            return {"success": False, "error": f"'{field}' was not configured."}
 
         if action in ("add", "replace"):
             if not value:
@@ -1451,13 +1696,9 @@ class SettingsService:
             try:
                 encrypted_token = store.encrypt(value)
                 encrypted_creds[field] = encrypted_token
-                # Persist the change
-                new_state = dict(state)
-                new_state["encrypted_credentials"] = encrypted_creds
-                self.store.save_state(new_state)
-                self.store.save_encrypted_credentials(encrypted_creds)
+                await self.store.save_encrypted_credentials(encrypted_creds)
                 return {"success": True, "action": action, "field": field}
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - report failure without leaking details
                 return {"success": False, "error": str(exc)}
 
         return {"success": False, "error": f"Unknown action: {action}"}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import traceback
@@ -72,12 +73,19 @@ class LoginRequest(BaseModel):
     identifier: str = Field(default="", max_length=254)
     email: str = Field(default="", max_length=254)
     username: str = Field(default="", max_length=64)
-    password: str = Field(min_length=1, max_length=1024)
+    password: str = Field(default="", max_length=1024)
+    token: str = Field(default="", max_length=1024)
 
     @model_validator(mode="after")
-    def _require_identifier(self) -> "LoginRequest":
-        if not (self.identifier.strip() or self.email.strip() or self.username.strip()):
-            raise ValueError("Email or username is required.")
+    def _require_identifier_or_token(self) -> "LoginRequest":
+        has_credentials = bool(
+            self.identifier.strip()
+            or self.email.strip()
+            or self.username.strip()
+            or self.password.strip()
+        )
+        if not (has_credentials or self.token.strip()):
+            raise ValueError("Email/username and password, or an admin token, is required.")
         return self
 
     def login_identifier(self) -> str:
@@ -86,6 +94,17 @@ class LoginRequest(BaseModel):
             or self.email.strip()
             or self.username.strip()
         )
+
+
+class _SimpleAdmin:
+    """Lightweight admin representation for token-based authentication."""
+
+    def __init__(self, *, username: str, email: str, display_name: str) -> None:
+        self.id = 0
+        self.username = username
+        self.email = email
+        self.display_name = display_name
+        self.is_active = True
 
 
 def _safe_validation_message(exc: ValidationError) -> str:
@@ -412,7 +431,16 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         runtime_obj = getattr(request.app.state, "runtime", None)
         auth_service = getattr(runtime_obj, "auth_service", None)
         is_public = method == "OPTIONS" or path in PUBLIC_PATHS
-        if not is_public:
+
+        # `ADMIN_TOKEN` (backend process environment) enables token-based admin
+        # auth: a valid `X-Admin-Token` header or a session issued by
+        # `/api/auth/login` with the same token authorizes protected routes.
+        # Without `ADMIN_TOKEN` the dashboard runs without token protection
+        # (local development), matching the documented behaviour.
+        admin_token = os.environ.get("ADMIN_TOKEN", "").strip()
+        auth_required = bool(admin_token)
+
+        if not is_public and auth_required:
             if auth_service is None:
                 response = _error_response(
                     503,
@@ -421,17 +449,30 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                 )
                 _apply_security_headers(response, request)
                 return response
+
+            admin = None
             cookie_value = request.cookies.get(SESSION_COOKIE_NAME) or ""
-            try:
-                admin = await auth_service.validate_session(cookie_value)
-            except DatabaseUnavailableError:
-                response = _error_response(
-                    503,
-                    "database_unavailable",
-                    "The authentication database is unavailable. Please try again.",
-                )
-                _apply_security_headers(response, request)
-                return response
+            if cookie_value:
+                try:
+                    admin = await auth_service.validate_session(cookie_value)
+                except DatabaseUnavailableError:
+                    response = _error_response(
+                        503,
+                        "database_unavailable",
+                        "The authentication database is unavailable. Please try again.",
+                    )
+                    _apply_security_headers(response, request)
+                    return response
+
+            if admin is None:
+                header_token = request.headers.get("x-admin-token", "").strip()
+                if header_token and hmac.compare_digest(header_token, admin_token):
+                    admin = _SimpleAdmin(
+                        username="admin",
+                        email="admin@fillip.local",
+                        display_name="Administrator",
+                    )
+
             if admin is None:
                 response = _error_response(
                     401,
@@ -597,27 +638,40 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                 "authentication_unavailable",
                 "Dashboard sign-in is not available. Check the server database configuration.",
             )
-        if await auth_service.setup_required():
-            return _error_response(
-                503,
-                "setup_required",
-                "No administrator account is configured. Complete initial administrator setup on the server.",
-            )
-        try:
-            result = await auth_service.authenticate(
-                payload.login_identifier(),
-                payload.password,
-                ip_address=client_key(request),
-                user_agent=request.headers.get("user-agent", ""),
-            )
-        except AuthLockedError as exc:
-            log.warning("Dashboard login temporarily locked from %s", client_key(request))
-            response = _error_response(429, "rate_limited", str(exc))
-            response.headers["Retry-After"] = str(exc.retry_after)
-            return response
-        except InvalidCredentialsError as exc:
-            log.warning("Dashboard login failed from %s", client_key(request))
-            return _error_response(401, "unauthorized", str(exc))
+        admin_token = os.environ.get("ADMIN_TOKEN", "").strip()
+
+        if payload.token.strip():
+            # Token-based login with ADMIN_TOKEN. Bypasses setup_required because
+            # a bootstrap administrator is created on first use. Never echoes the
+            # token back in the response.
+            if not admin_token or not hmac.compare_digest(payload.token, admin_token):
+                log.warning("Dashboard token login failed from %s", client_key(request))
+                return _error_response(401, "unauthorized", "Invalid admin token.")
+            try:
+                result = await auth_service.authenticate_with_token(payload.token)
+            except Exception as exc:  # noqa: BLE001 - never leak auth internals
+                message = redact_text(
+                    str(exc), settings=_runtime_settings(request)
+                ) or "Token login failed."
+                return _error_response(500, "internal_error", message)
+            if result is None:
+                return _error_response(401, "unauthorized", "Invalid admin token.")
+        else:
+            try:
+                result = await auth_service.authenticate(
+                    payload.login_identifier(),
+                    payload.password,
+                    ip_address=client_key(request),
+                    user_agent=request.headers.get("user-agent", ""),
+                )
+            except AuthLockedError as exc:
+                log.warning("Dashboard login temporarily locked from %s", client_key(request))
+                response = _error_response(429, "rate_limited", str(exc))
+                response.headers["Retry-After"] = str(exc.retry_after)
+                return response
+            except InvalidCredentialsError as exc:
+                log.warning("Dashboard login failed from %s", client_key(request))
+                return _error_response(401, "unauthorized", str(exc))
         ttl = result.ttl_seconds or resolve_session_ttl(runtime_obj)
         response = JSONResponse(
             {

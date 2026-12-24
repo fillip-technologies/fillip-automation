@@ -411,6 +411,13 @@ class TestConnectionRequest(BaseModel):
         return data
 
 
+class RefreshModelsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(max_length=40)
+    target: str = Field(pattern="^(ai|image)$", default="ai")
+
+
 @router.get(
     "/managed",
     summary="Get editable settings, sources and pending restart state (no secrets)",
@@ -448,6 +455,23 @@ async def test_connection(
         payload.target,
         overrides=payload.overrides,
         platform=payload.platform,
+    )
+
+
+@router.post(
+    "/refresh-models",
+    summary="Discover available models from a configured provider API",
+)
+async def refresh_models(
+    runtime: Runtime = Depends(get_runtime),
+    payload: RefreshModelsRequest = Body(...),
+) -> dict:
+    """Discover provider models without exposing credentials.
+
+    Manual model ID entry remains supported when discovery is unavailable.
+    """
+    return await runtime.settings_service.refresh_models(
+        payload.provider, target=payload.target
     )
 
 

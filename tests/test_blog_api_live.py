@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -959,6 +959,84 @@ def test_mock_mode_regression_create_publish_unpublish_delete(runtime: Runtime) 
         assert slug == blog.slug
         with pytest.raises(CMSNotFoundError):
             await cms.get_blog(blog.id)
+
+    asyncio.run(scenario())
+
+
+def test_live_cms_scheduled_blog_publish_persists_and_prevents_duplicates(
+    tmp_path,
+) -> None:
+    settings = _settings(
+        mock_cms_path=str(tmp_path / "mock_cms.json"),
+        social_store_path=str(tmp_path / "social.json"),
+        social_token_key="test-token-key",
+        blog_schedule_store_path=str(tmp_path / "blog_schedules.json"),
+        blog_import_store_path=str(tmp_path / "blog_imports.json"),
+        blog_import_dir=str(tmp_path / "blogs"),
+        autopilot_store_path=str(tmp_path / "autopilot.json"),
+        settings_store_path=str(tmp_path / "settings.json"),
+        seo_optimizer_store_path=str(tmp_path / "seo_optimizer.json"),
+    )
+    captures: list[dict] = []
+    client = _client(_strict_cms_handler(captures), settings=settings)
+    runtime = Runtime(settings, cms=client, claude_factory=lambda: FakeClaude())
+
+    async def scenario() -> None:
+        blog = await runtime.blog_service.save_draft(
+            BlogInput(
+                title="Mocked Live Scheduled Guide",
+                excerpt="Practical guide to scheduled publishing.",
+                body_markdown=article_body(),
+                category="AI Automation",
+                tags=["AI", "Automation"],
+                focus_keyword="AI automation for small business",
+                meta_title="Mocked Live Scheduled Guide",
+                meta_description="Practical guide to scheduled publishing.",
+            )
+        )
+        schedule = await runtime.blog_schedule_service.schedule_blog(
+            blog.id,
+            datetime.now(timezone.utc) - timedelta(seconds=5),
+            timezone_name="UTC",
+        )
+        assert schedule.status == "scheduled"
+
+        result = await runtime.automation_service.process_due()
+        assert result.blogs_published == 1
+        assert result.blog_ids == [blog.id]
+        stored = await runtime.blog_schedule_store.get_schedule(schedule.id)
+        assert stored is not None
+        assert stored.status == "published"
+        assert stored.attempts == 1
+        assert stored.published_at is not None
+        assert stored.published_url.endswith(f"/blog/{blog.slug}")
+        published = await runtime.blog_service.get_blog(blog.id)
+        assert published.status == "published"
+
+        publish_calls = [
+            call
+            for call in captures
+            if call["method"] == "POST" and call["path"].endswith("/publish")
+        ]
+        assert len(publish_calls) == 1
+        assert publish_calls[0]["payload"] == {"published": True}
+
+        again = await runtime.automation_service.process_due(
+            now=datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+        assert again.blogs_published == 0
+        still = await runtime.blog_schedule_store.get_schedule(schedule.id)
+        assert still is not None
+        assert still.status == "published"
+        assert still.attempts == 1
+        assert len(
+            [
+                call
+                for call in captures
+                if call["method"] == "POST" and call["path"].endswith("/publish")
+            ]
+        ) == 1
+        await runtime.aclose()
 
     asyncio.run(scenario())
 

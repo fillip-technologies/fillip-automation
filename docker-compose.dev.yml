@@ -1,0 +1,19 @@
+version: "3.9"
+services:
+  dashboard:
+    environment:
+      APP_ENV: development
+      CMS_MODE: mock
+      SOCIAL_MODE: mock
+  mcp:
+    environment:
+      APP_ENV: development
+      CMS_MODE: mock
+      SOCIAL_MODE: mock
+  scheduler:
+    environment:
+      APP_ENV: development
+      CMS_MODE: mock
+      SOCIAL_MODE: mock
+volumes:
+  fillip_data: {}

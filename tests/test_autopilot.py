@@ -17,7 +17,7 @@ from conftest import FakeClaude, default_responses
 from dashboard.backend.api.server import create_app
 from fillip_content.config.settings import Settings
 from fillip_content.container import Runtime
-from fillip_content.errors import ContentValidationError
+from fillip_content.errors import CMSRequestError, ContentValidationError
 from fillip_content.integrations.images.provider import GeneratedImage, ImageProvider
 from fillip_content.schemas.autopilot import (
     AutopilotCampaignInput,
@@ -819,6 +819,697 @@ def test_failed_post_retry_recovers_without_duplicates_or_secret_leaks(
                 await svc.retry_failed_post(
                     campaign_id, failed_post.id, background=False, now=due_now
                 )
+        finally:
+            await runtime.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_near_future_campaign_publishes_at_due_after_restart_without_duplicates(
+    tmp_path,
+) -> None:
+    async def scenario() -> None:
+        runtime, fake = _make_runtime(
+            tmp_path,
+            topics=["AI Reporting for Lean Teams"],
+            autopilot_batch_size=2,
+        )
+        try:
+            svc = runtime.autopilot_service
+            now = datetime(2031, 5, 1, 0, 0, tzinfo=timezone.utc)
+            created = await svc.create_campaign(
+                _campaign_input(posts_count=1, mode="auto_publish"),
+                background=False,
+                now=now,
+            )
+            campaign_id = created.campaign.id
+            await svc.process_due(limit=5, now=now)
+            scheduled = (await svc.get_campaign_view(campaign_id, now=now)).campaign
+            post = scheduled.posts[0]
+            assert post.status == "scheduled"
+            blog_id = post.blog_id
+            schedule_id = post.schedule_id
+            slot = post.scheduled_at
+            assert slot == datetime(2031, 5, 2, 9, 0, tzinfo=timezone.utc)
+            ai_calls_after_generation = len(fake.calls)
+        finally:
+            await runtime.aclose()
+
+        restarted = Runtime(runtime.settings, claude_factory=lambda: fake)
+        try:
+            publish_calls: list[str] = []
+            original_publish = restarted.cms.publish_blog
+
+            async def counting_publish(blog_id: str, *, published: bool = True):
+                publish_calls.append(blog_id)
+                return await original_publish(blog_id, published=published)
+
+            restarted.cms.publish_blog = counting_publish  # type: ignore[method-assign]
+
+            early = await restarted.automation_service.process_due(
+                limit=25, now=slot - timedelta(seconds=1)
+            )
+            assert early.blogs_published == 0
+            assert publish_calls == []
+            still = await restarted.autopilot_service.get_campaign_view(
+                campaign_id, now=slot - timedelta(seconds=1)
+            )
+            assert still.campaign.posts[0].status == "scheduled"
+            assert still.totals.scheduled == 1
+            assert still.campaign.status == "active"
+
+            due = await restarted.automation_service.process_due(
+                limit=25, now=slot
+            )
+            assert due.blogs_published == 1
+            assert publish_calls == [blog_id]
+            done = await restarted.autopilot_service.get_campaign_view(
+                campaign_id, now=slot
+            )
+            published_post = done.campaign.posts[0]
+            assert done.campaign.status == "completed"
+            assert published_post.status == "published"
+            assert published_post.blog_id == blog_id
+            assert published_post.schedule_id == schedule_id
+            assert published_post.published_url.startswith(
+                "https://mock.fillip.local/blog/"
+            )
+            assert published_post.published_at is not None
+            assert published_post.error == ""
+            assert len(fake.calls) == ai_calls_after_generation
+
+            stored_schedule = await restarted.blog_schedule_store.get_schedule(
+                schedule_id
+            )
+            assert stored_schedule is not None
+            assert stored_schedule.status == "published"
+            assert stored_schedule.attempts == 1
+            assert stored_schedule.published_url == published_post.published_url
+            assert stored_schedule.last_error == ""
+            stored_blog = await restarted.blog_service.get_blog(blog_id)
+            assert stored_blog.status == "published"
+
+            # A later scheduler pass and a fresh runtime never publish twice or
+            # regenerate the already published content.
+            repeat = await restarted.automation_service.process_due(
+                limit=25, now=slot + timedelta(hours=1)
+            )
+            assert repeat.blogs_published == 0
+            assert publish_calls == [blog_id]
+            restarted_again = Runtime(
+                restarted.settings, claude_factory=lambda: fake
+            )
+            try:
+                again = await restarted_again.automation_service.process_due(
+                    limit=25, now=slot + timedelta(hours=2)
+                )
+                assert again.blogs_published == 0
+                final = await restarted_again.autopilot_service.get_campaign_view(
+                    campaign_id, now=slot + timedelta(hours=2)
+                )
+                assert final.campaign.status == "completed"
+                assert final.campaign.posts[0].status == "published"
+                assert (
+                    await restarted_again.blog_schedule_service.list_schedules(
+                        limit=10
+                    )
+                ).total == 1
+                assert (
+                    await restarted_again.blog_service.list_blogs(limit=100)
+                ).total == 1
+                assert len(fake.calls) == ai_calls_after_generation
+            finally:
+                await restarted_again.aclose()
+        finally:
+            await restarted.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_publish_failure_retry_syncs_publishing_and_completes_without_duplicate(
+    tmp_path,
+) -> None:
+    async def scenario() -> None:
+        runtime, fake = _make_runtime(
+            tmp_path,
+            topics=["AI Reporting for Lean Teams"],
+            autopilot_batch_size=2,
+            automation_max_attempts=1,
+        )
+        try:
+            svc = runtime.autopilot_service
+            now = datetime(2031, 5, 1, 0, 0, tzinfo=timezone.utc)
+            created = await svc.create_campaign(
+                _campaign_input(posts_count=1, mode="auto_publish"),
+                background=False,
+                now=now,
+            )
+            campaign_id = created.campaign.id
+            await svc.process_due(limit=5, now=now)
+            post = (await svc.get_campaign_view(campaign_id, now=now)).campaign.posts[0]
+            schedule_id = post.schedule_id
+            blog_id = post.blog_id
+            slot = post.scheduled_at
+            ai_calls_after_generation = len(fake.calls)
+
+            async def failing_publish(blog_id_arg: str, *, published: bool = True):
+                raise CMSRequestError("temporary CMS outage")
+
+            runtime.cms.publish_blog = failing_publish  # type: ignore[method-assign]
+            failed = await runtime.automation_service.process_due(
+                limit=25, now=slot
+            )
+            assert failed.blogs_failed == 1
+            assert failed.blogs_retried == 0
+            view = await svc.get_campaign_view(campaign_id, now=slot)
+            failed_post = view.campaign.posts[0]
+            assert view.campaign.status == "active"
+            assert failed_post.status == "failed"
+            assert "temporary CMS outage" in failed_post.error
+            assert failed_post.schedule_id == schedule_id
+            assert failed_post.blog_id == blog_id
+            assert view.totals.failed == 1
+            stored_failed = await runtime.blog_schedule_store.get_schedule(
+                schedule_id
+            )
+            assert stored_failed is not None
+            assert stored_failed.status == "failed"
+            assert stored_failed.attempts == 1
+            assert "temporary CMS outage" in stored_failed.last_error
+
+            retry_at = slot + timedelta(seconds=10)
+            await runtime.blog_schedule_service.retry_schedule(
+                schedule_id, run_now=False, now=retry_at
+            )
+            retried_view = await svc.get_campaign_view(
+                campaign_id, now=retry_at
+            )
+            retried_post = retried_view.campaign.posts[0]
+            assert retried_post.status == "scheduled"
+            assert retried_post.error == ""
+            assert retried_post.schedule_id == schedule_id
+            assert retried_post.scheduled_at == retry_at
+
+            publish_calls: list[str] = []
+            mid_publish_status: dict[str, Any] = {}
+            original_publish = _mock_publish(runtime)
+
+            async def observing_publish(
+                blog_id_arg: str, *, published: bool = True
+            ):
+                publish_now = retry_at + timedelta(seconds=5)
+                stored = await runtime.autopilot_store.get_campaign(campaign_id)
+                mid_publish_status["stored_post"] = stored.posts[0].status
+                mid = await svc.get_campaign_view(
+                    campaign_id, now=publish_now
+                )
+                mid_publish_status["post"] = mid.campaign.posts[0].status
+                mid_publish_status["scheduled_total"] = mid.totals.scheduled
+                publish_calls.append(blog_id_arg)
+                return await original_publish(blog_id_arg, published=published)
+
+            runtime.cms.publish_blog = observing_publish  # type: ignore[method-assign]
+            publish_now = retry_at + timedelta(seconds=5)
+            published = await runtime.automation_service.process_due(
+                limit=25, now=publish_now
+            )
+            assert published.blogs_published == 1
+            assert mid_publish_status == {
+                "stored_post": "publishing",
+                "post": "publishing",
+                "scheduled_total": 1,
+            }
+            assert publish_calls == [blog_id]
+            final = await svc.get_campaign_view(
+                campaign_id, now=publish_now + timedelta(seconds=1)
+            )
+            final_post = final.campaign.posts[0]
+            assert final.campaign.status == "completed"
+            assert final_post.status == "published"
+            assert final_post.error == ""
+            assert final_post.published_url.startswith(
+                "https://mock.fillip.local/blog/"
+            )
+            assert final_post.published_at is not None
+            assert final_post.schedule_id == schedule_id
+            assert len(fake.calls) == ai_calls_after_generation
+            assert (
+                await runtime.blog_schedule_service.list_schedules(limit=10)
+            ).total == 1
+            assert (
+                await runtime.blog_service.list_blogs(limit=100)
+            ).total == 1
+
+            repeat = await runtime.automation_service.process_due(
+                limit=25, now=publish_now + timedelta(hours=1)
+            )
+            assert repeat.blogs_published == 0
+            assert publish_calls == [blog_id]
+        finally:
+            await runtime.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_retry_failed_post_publishes_after_failure_without_regenerating_ai(
+    tmp_path,
+) -> None:
+    async def scenario() -> None:
+        runtime, fake = _make_runtime(
+            tmp_path,
+            topics=["AI Reporting for Lean Teams"],
+            autopilot_batch_size=2,
+            automation_max_attempts=1,
+        )
+        try:
+            svc = runtime.autopilot_service
+            now = datetime(2031, 5, 1, 0, 0, tzinfo=timezone.utc)
+            created = await svc.create_campaign(
+                _campaign_input(posts_count=1, mode="auto_publish"),
+                background=False,
+                now=now,
+            )
+            campaign_id = created.campaign.id
+            await svc.process_due(limit=5, now=now)
+            post = (await svc.get_campaign_view(campaign_id, now=now)).campaign.posts[0]
+            schedule_id = post.schedule_id
+            blog_id = post.blog_id
+            slot = post.scheduled_at
+            ai_calls_after_generation = len(fake.calls)
+
+            async def failing_publish(blog_id_arg: str, *, published: bool = True):
+                raise CMSRequestError("CMS temporarily unreachable")
+
+            runtime.cms.publish_blog = failing_publish  # type: ignore[method-assign]
+            await runtime.automation_service.process_due(limit=25, now=slot)
+            failed_view = await svc.get_campaign_view(campaign_id, now=slot)
+            failed_post = failed_view.campaign.posts[0]
+            assert failed_post.status == "failed"
+            assert "CMS temporarily unreachable" in failed_post.error
+
+            publish_calls: list[str] = []
+            original_publish = runtime.cms.publish_blog
+
+            async def counting_publish(blog_id_arg: str, *, published: bool = True):
+                publish_calls.append(blog_id_arg)
+                return await original_publish(blog_id_arg, published=published)
+
+            # Restore the real mock CMS publisher for the retry path.
+            runtime.cms.publish_blog = _mock_publish(runtime)  # type: ignore[method-assign]
+            original_publish = runtime.cms.publish_blog
+
+            async def counted_publish(blog_id_arg: str, *, published: bool = True):
+                publish_calls.append(blog_id_arg)
+                return await original_publish(blog_id_arg, published=published)
+
+            runtime.cms.publish_blog = counted_publish  # type: ignore[method-assign]
+
+            retry_at = slot + timedelta(minutes=1)
+            retried = await svc.retry_failed_post(
+                campaign_id, failed_post.id, background=False, now=retry_at
+            )
+            assert retried.campaign.posts[0].status == "pending"
+            assert retried.campaign.posts[0].error == ""
+
+            processed = await svc.process_due(limit=5, now=retry_at)
+            assert processed.posts_failed == 0
+            assert processed.posts_scheduled == 1
+            rescheduled = await svc.get_campaign_view(campaign_id, now=retry_at)
+            rescheduled_post = rescheduled.campaign.posts[0]
+            assert rescheduled_post.status == "scheduled"
+            assert rescheduled_post.schedule_id == schedule_id
+            assert rescheduled_post.blog_id == blog_id
+            assert len(fake.calls) == ai_calls_after_generation
+            assert (
+                await runtime.blog_service.list_blogs(limit=100)
+            ).total == 1
+
+            published = await runtime.automation_service.process_due(
+                limit=25, now=retry_at + timedelta(seconds=5)
+            )
+            assert published.blogs_published == 1
+            assert publish_calls == [blog_id]
+            done = await svc.get_campaign_view(
+                campaign_id, now=retry_at + timedelta(seconds=6)
+            )
+            assert done.campaign.status == "completed"
+            assert done.campaign.posts[0].status == "published"
+            assert done.campaign.posts[0].error == ""
+            assert len(fake.calls) == ai_calls_after_generation
+
+            repeat = await runtime.automation_service.process_due(
+                limit=25, now=retry_at + timedelta(hours=1)
+            )
+            assert repeat.blogs_published == 0
+            assert publish_calls == [blog_id]
+        finally:
+            await runtime.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_autopilot_watcher_publishes_near_future_job_without_global_polling(
+    tmp_path,
+) -> None:
+    async def scenario() -> None:
+        runtime, fake = _make_runtime(
+            tmp_path,
+            topics=["AI Reporting for Lean Teams"],
+            autopilot_batch_size=2,
+            automation_poll_seconds=0,
+        )
+        try:
+            svc = runtime.autopilot_service
+            now = datetime(2031, 5, 1, 0, 0, tzinfo=timezone.utc)
+            created = await svc.create_campaign(
+                _campaign_input(posts_count=1, mode="auto_publish"),
+                background=True,
+                now=now,
+            )
+            campaign_id = created.campaign.id
+            post = created.campaign.posts[0]
+            for _ in range(100):
+                view = await svc.get_campaign_view(campaign_id, now=now)
+                post = view.campaign.posts[0]
+                if post.status == "scheduled":
+                    break
+                await asyncio.sleep(0.05)
+            assert post.status == "scheduled"
+            schedule_id = post.schedule_id
+            schedule = await runtime.blog_schedule_store.get_schedule(schedule_id)
+            assert schedule is not None
+            ai_calls = len(fake.calls)
+
+            due = datetime.now(timezone.utc) + timedelta(seconds=1.2)
+            await runtime.blog_schedule_store.save_schedule(
+                schedule.model_copy(
+                    update={"scheduled_at": due, "updated_at": now}
+                )
+            )
+            await svc.store.update_campaign_post(
+                campaign_id,
+                post.model_copy(update={"scheduled_at": due, "updated_at": now}),
+            )
+            svc._signal_schedule_wake()
+
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                view = await svc.get_campaign_view(campaign_id)
+                if view.campaign.posts[0].status == "published":
+                    break
+            assert view.campaign.status == "completed"
+            final_post = view.campaign.posts[0]
+            assert final_post.status == "published"
+            assert final_post.published_url.startswith(
+                "https://mock.fillip.local/blog/"
+            )
+            assert len(fake.calls) == ai_calls
+            stored = await runtime.blog_schedule_store.get_schedule(schedule_id)
+            assert stored is not None and stored.status == "published"
+            blogs = await runtime.blog_service.list_blogs(limit=100)
+            assert blogs.total == 1
+        finally:
+            await runtime.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_start_polling_watcher_recovers_persisted_campaign_and_stops(
+    tmp_path,
+) -> None:
+    async def scenario() -> None:
+        runtime, fake = _make_runtime(
+            tmp_path,
+            topics=["AI Reporting for Lean Teams"],
+            autopilot_batch_size=2,
+            automation_poll_seconds=0,
+        )
+        now = datetime(2031, 5, 1, 0, 0, tzinfo=timezone.utc)
+        try:
+            svc = runtime.autopilot_service
+            created = await svc.create_campaign(
+                _campaign_input(posts_count=1, mode="auto_publish"),
+                background=False,
+                now=now,
+            )
+            campaign_id = created.campaign.id
+            await svc.process_due(limit=5, now=now)
+            post = (await svc.get_campaign_view(campaign_id, now=now)).campaign.posts[0]
+            assert post.status == "scheduled"
+            schedule_id = post.schedule_id
+            assert svc._schedule_watcher is None
+            ai_calls = len(fake.calls)
+
+            due = datetime.now(timezone.utc) + timedelta(seconds=1.2)
+            schedule = await runtime.blog_schedule_store.get_schedule(schedule_id)
+            assert schedule is not None
+            await runtime.blog_schedule_store.save_schedule(
+                schedule.model_copy(
+                    update={"scheduled_at": due, "updated_at": now}
+                )
+            )
+            await svc.store.update_campaign_post(
+                campaign_id,
+                post.model_copy(update={"scheduled_at": due, "updated_at": now}),
+            )
+        finally:
+            await runtime.aclose()
+
+        restarted = Runtime(runtime.settings, claude_factory=lambda: fake)
+        try:
+            restarted.automation_service.start_polling()
+            watcher = restarted.autopilot_service._schedule_watcher
+            assert watcher is not None and not watcher.done()
+
+            view = await restarted.autopilot_service.get_campaign_view(campaign_id)
+            for _ in range(150):
+                view = await restarted.autopilot_service.get_campaign_view(
+                    campaign_id
+                )
+                if view.campaign.posts[0].status == "published":
+                    break
+                await asyncio.sleep(0.1)
+            assert view.campaign.status == "completed"
+            final_post = view.campaign.posts[0]
+            assert final_post.status == "published"
+            assert final_post.published_url.startswith(
+                "https://mock.fillip.local/blog/"
+            )
+            assert len(fake.calls) == ai_calls
+
+            await restarted.automation_service.stop_polling()
+            assert restarted.autopilot_service._schedule_watcher is None
+            assert watcher.done()
+        finally:
+            await restarted.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_externally_cancelled_campaign_schedule_becomes_retryable_failure(
+    tmp_path,
+) -> None:
+    async def scenario() -> None:
+        runtime, fake = _make_runtime(
+            tmp_path,
+            topics=["AI Reporting for Lean Teams"],
+            autopilot_batch_size=2,
+        )
+        try:
+            svc = runtime.autopilot_service
+            now = datetime(2031, 5, 1, 0, 0, tzinfo=timezone.utc)
+            created = await svc.create_campaign(
+                _campaign_input(posts_count=1, mode="auto_publish"),
+                background=False,
+                now=now,
+            )
+            campaign_id = created.campaign.id
+            await svc.process_due(limit=5, now=now)
+            post = (await svc.get_campaign_view(campaign_id, now=now)).campaign.posts[0]
+            old_schedule_id = post.schedule_id
+            planned_slot = post.scheduled_at
+            ai_calls = len(fake.calls)
+
+            await runtime.blog_schedule_service.cancel_schedule(
+                schedule_id=old_schedule_id
+            )
+            cancelled = await svc.get_campaign_view(campaign_id, now=now)
+            cancelled_post = cancelled.campaign.posts[0]
+            assert cancelled_post.status == "failed"
+            assert "cancelled" in cancelled_post.error.lower()
+
+            retry_at = now + timedelta(minutes=1)
+            await svc.retry_failed_post(
+                campaign_id, cancelled_post.id, background=False, now=retry_at
+            )
+            processed = await svc.process_due(limit=5, now=retry_at)
+            assert processed.posts_scheduled == 1
+            rescheduled = await svc.get_campaign_view(campaign_id, now=retry_at)
+            rescheduled_post = rescheduled.campaign.posts[0]
+            assert rescheduled_post.status == "scheduled"
+            assert rescheduled_post.schedule_id != old_schedule_id
+            assert rescheduled_post.scheduled_at == planned_slot
+            assert len(fake.calls) == ai_calls
+
+            published = await runtime.automation_service.process_due(
+                limit=25, now=planned_slot
+            )
+            assert published.blogs_published == 1
+            done = await svc.get_campaign_view(
+                campaign_id, now=planned_slot + timedelta(seconds=1)
+            )
+            assert done.campaign.status == "completed"
+            assert done.campaign.posts[0].status == "published"
+            assert len(fake.calls) == ai_calls
+        finally:
+            await runtime.aclose()
+
+    asyncio.run(scenario())
+
+
+def _mock_publish(runtime: Runtime):
+    """Return the mock CMS publish implementation even after monkeypatching."""
+
+    async def publish(blog_id: str, *, published: bool = True):
+        from fillip_content.integrations.cms.mock.client import MockCMSClient
+
+        return await MockCMSClient.publish_blog(
+            runtime.cms, blog_id, published=published
+        )
+
+    return publish
+
+
+def test_rescheduled_campaign_schedule_updates_post_and_publishes_at_new_time(
+    tmp_path,
+) -> None:
+    async def scenario() -> None:
+        runtime, _ = _make_runtime(
+            tmp_path,
+            topics=["AI Reporting for Lean Teams"],
+            autopilot_batch_size=2,
+        )
+        try:
+            svc = runtime.autopilot_service
+            now = datetime(2031, 5, 1, 0, 0, tzinfo=timezone.utc)
+            created = await svc.create_campaign(
+                _campaign_input(posts_count=1, mode="auto_publish"),
+                background=False,
+                now=now,
+            )
+            campaign_id = created.campaign.id
+            await svc.process_due(limit=5, now=now)
+            post = (await svc.get_campaign_view(campaign_id, now=now)).campaign.posts[0]
+            old_slot = post.scheduled_at
+            schedule_id = post.schedule_id
+
+            new_slot = datetime(2031, 5, 3, 12, 0, tzinfo=timezone.utc)
+            await runtime.blog_schedule_service.reschedule_schedule(
+                schedule_id,
+                new_slot,
+                timezone_name="UTC",
+                now=now,
+            )
+            resynced = await svc.get_campaign_view(campaign_id, now=now)
+            assert resynced.campaign.posts[0].scheduled_at == new_slot
+            assert resynced.next_publish_at == new_slot
+
+            publish_calls: list[str] = []
+            original_publish = runtime.cms.publish_blog
+
+            async def counting_publish(blog_id: str, *, published: bool = True):
+                publish_calls.append(blog_id)
+                return await original_publish(blog_id, published=published)
+
+            runtime.cms.publish_blog = counting_publish  # type: ignore[method-assign]
+
+            early = await runtime.automation_service.process_due(
+                limit=25, now=old_slot + timedelta(hours=1)
+            )
+            assert early.blogs_published == 0
+            assert publish_calls == []
+            due = await runtime.automation_service.process_due(
+                limit=25, now=new_slot
+            )
+            assert due.blogs_published == 1
+            assert publish_calls == [post.blog_id]
+            done = await svc.get_campaign_view(campaign_id, now=new_slot)
+            assert done.campaign.status == "completed"
+            assert done.campaign.posts[0].status == "published"
+        finally:
+            await runtime.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_retry_recreates_missing_cms_draft_from_artifacts_without_ai_calls(
+    tmp_path,
+) -> None:
+    async def scenario() -> None:
+        runtime, fake = _make_runtime(
+            tmp_path,
+            topics=["AI Reporting for Lean Teams"],
+            autopilot_batch_size=2,
+        )
+        try:
+            svc = runtime.autopilot_service
+            now = datetime(2031, 5, 1, 0, 0, tzinfo=timezone.utc)
+            created = await svc.create_campaign(
+                _campaign_input(posts_count=1, mode="auto_publish"),
+                background=False,
+                now=now,
+            )
+            campaign_id = created.campaign.id
+            await svc.process_due(limit=5, now=now)
+            post = (await svc.get_campaign_view(campaign_id, now=now)).campaign.posts[0]
+            old_blog_id = post.blog_id
+            old_schedule_id = post.schedule_id
+            slot = post.scheduled_at
+            ai_calls_after_generation = len(fake.calls)
+
+            await runtime.cms.delete_blog(old_blog_id)
+            missing = await runtime.automation_service.process_due(
+                limit=25, now=slot
+            )
+            assert missing.blogs_failed == 1
+            failed_view = await svc.get_campaign_view(campaign_id, now=slot)
+            failed_post = failed_view.campaign.posts[0]
+            assert failed_post.status == "failed"
+            assert "not found" in failed_post.error.lower()
+            stored_schedule = await runtime.blog_schedule_store.get_schedule(
+                old_schedule_id
+            )
+            assert stored_schedule is not None
+            assert stored_schedule.status == "failed"
+
+            retry_at = slot + timedelta(minutes=1)
+            await svc.retry_failed_post(
+                campaign_id, failed_post.id, background=False, now=retry_at
+            )
+            processed = await svc.process_due(limit=5, now=retry_at)
+            assert processed.posts_failed == 0
+            recovered = await svc.get_campaign_view(campaign_id, now=retry_at)
+            recovered_post = recovered.campaign.posts[0]
+            assert recovered_post.status == "scheduled"
+            assert recovered_post.blog_id
+            assert recovered_post.blog_id != old_blog_id
+            assert recovered_post.schedule_id
+            assert recovered_post.schedule_id != old_schedule_id
+            assert len(fake.calls) == ai_calls_after_generation
+            blogs = await runtime.blog_service.list_blogs(limit=100)
+            assert blogs.total == 1
+            assert blogs.items[0].status == "draft"
+
+            published = await runtime.automation_service.process_due(
+                limit=25, now=retry_at + timedelta(seconds=5)
+            )
+            assert published.blogs_published == 1
+            done = await svc.get_campaign_view(
+                campaign_id, now=retry_at + timedelta(seconds=6)
+            )
+            assert done.campaign.status == "completed"
+            assert done.campaign.posts[0].status == "published"
+            assert len(fake.calls) == ai_calls_after_generation
         finally:
             await runtime.aclose()
 

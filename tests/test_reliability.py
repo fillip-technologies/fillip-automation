@@ -8,18 +8,22 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 from datetime import timedelta
 from pathlib import Path
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
+from dashboard.backend.api.server import create_app
 from fillip_content.config.settings import Settings
 from fillip_content.container import Runtime
 from fillip_content.errors import ConfigurationRequiredError, SocialAuthError
 from fillip_content.integrations.social.base import OAuthTokens
 from fillip_content.integrations.social.callback_server import CallbackServer
 from fillip_content.integrations.social.store import SocialStore
+from fillip_content.integrations.social.x import XClient
 from fillip_content.schemas.social import (
     SocialAccount,
     SocialPost,
@@ -219,6 +223,42 @@ def test_scheduler_requires_positive_poll_interval(tmp_path) -> None:
     )
 
 
+def test_dashboard_lifespan_starts_and_stops_configured_polling(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+    settings = Settings(
+        anthropic_api_key="test-key",
+        cms_mode="mock",
+        social_mode="mock",
+        social_store_path=str(tmp_path / "social.json"),
+        social_token_key="test-token-key",
+        mock_cms_path=str(tmp_path / "mock_cms.json"),
+        blog_schedule_store_path=str(tmp_path / "blogs_schedules.json"),
+        blog_import_store_path=str(tmp_path / "blog_imports.json"),
+        blog_import_dir=str(tmp_path / "blogs"),
+        autopilot_store_path=str(tmp_path / "autopilot.json"),
+        settings_store_path=str(tmp_path / "settings.json"),
+        automation_poll_seconds=30,
+        log_level="WARNING",
+        _env_file=None,
+    )
+    runtime = Runtime(settings)
+    called = threading.Event()
+
+    async def fake_process_due(*args, **kwargs):
+        called.set()
+        return None
+
+    runtime.automation_service.process_due = fake_process_due  # type: ignore[method-assign]
+    app = create_app(runtime=runtime)
+    with TestClient(app):
+        assert called.wait(timeout=5), "dashboard did not start the poll loop"
+        assert runtime.automation_service._poll_task is not None
+        assert not runtime.automation_service._poll_task.done()
+    assert runtime.automation_service._poll_task is None
+
+
 def test_claim_scheduled_post_is_exclusive(runtime: Runtime) -> None:
     async def scenario() -> None:
         account = await _connect_account(runtime)
@@ -265,6 +305,88 @@ def test_process_due_posts_concurrent_calls_publish_once(runtime: Runtime) -> No
         stored = await runtime.social_service.get_post(post.id)
         assert stored.status == "published"
         await runtime.social_service.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_scheduled_social_post_publishes_through_mocked_x_adapter(
+    tmp_path,
+) -> None:
+    settings = Settings(
+        anthropic_api_key="test-key",
+        x_client_id="test-client-id",
+        x_client_secret="test-client-secret",
+        social_mode="live",
+        social_store_path=str(tmp_path / "social.json"),
+        social_token_key="test-token-key",
+        mock_cms_path=str(tmp_path / "mock_cms.json"),
+        blog_schedule_store_path=str(tmp_path / "blog_schedules.json"),
+        autopilot_store_path=str(tmp_path / "autopilot.json"),
+        settings_store_path=str(tmp_path / "settings.json"),
+        log_level="WARNING",
+        _env_file=None,
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "POST" and request.url.path == "/2/tweets":
+            return httpx.Response(201, json={"data": {"id": "tweet-9001"}})
+        return httpx.Response(404, json={"detail": "unexpected"})
+
+    runtime = Runtime(settings)
+    client = XClient(settings, transport=httpx.MockTransport(handler))
+    service = SocialService(
+        settings,
+        runtime.social_store,
+        runtime.cms,
+        lambda: None,  # type: ignore[arg-type]
+        clients={"x": client},
+    )
+    runtime._social_service = service
+
+    async def scenario() -> None:
+        account = SocialAccount(
+            id="sa_x_scheduled",
+            platform="x",
+            display_name="Fillip X",
+            external_id="x-user-1",
+            username="fillip",
+        )
+        await runtime.social_store.save_account(
+            account,
+            OAuthTokens(
+                access_token="x-access",
+                refresh_token="x-refresh",
+                expires_at=utcnow() + timedelta(hours=1),
+            ),
+        )
+        post = SocialPost(
+            id="sp_x_scheduled",
+            platform="x",
+            account_id=account.id,
+            status="scheduled",
+            caption="Publish this scheduled post.",
+            scheduled_at=utcnow() - timedelta(seconds=5),
+            idempotency_key="scheduled-x-key",
+        )
+        await runtime.social_store.save_post(post)
+
+        result = await runtime.automation_service.process_due()
+        assert result.published == 1
+        assert result.post_ids == [post.id]
+        stored = await service.get_post(post.id)
+        assert stored.status == "published"
+        assert stored.external_post_id == "tweet-9001"
+        assert stored.url == "https://x.com/fillip/status/tweet-9001"
+        assert stored.simulated is False
+        assert len(requests) == 1
+
+        again = await runtime.automation_service.process_due()
+        assert again.published == 0
+        assert len(requests) == 1
+        assert (await service.get_post(post.id)).status == "published"
+        await service.aclose()
 
     asyncio.run(scenario())
 

@@ -213,9 +213,14 @@ async def lifespan(app: FastAPI) -> Any:
             )
             await memory_auth.initialize()
             provided.auth_service = memory_auth
+        # Honour the configured poll interval for native dashboard runs. Compose
+        # disables this via DISABLE_BACKGROUND_POLLING=1 so only the dedicated
+        # scheduler worker polls there.
+        provided.automation_service.start_polling()
         try:
             yield
         finally:
+            await provided.automation_service.stop_polling()
             log.info("Dashboard shutting down (injected runtime kept open)")
         return
 
@@ -300,11 +305,13 @@ async def lifespan(app: FastAPI) -> Any:
     )
     runtime = Runtime(settings, auth_service=auth_service)
     app.state.runtime = runtime
+    runtime.automation_service.start_polling()
     log.info("Dashboard Runtime created")
     try:
         yield
     finally:
         log.info("Dashboard shutting down...")
+        await runtime.automation_service.stop_polling()
         await runtime.aclose()
         log.info("Dashboard Runtime closed")
 

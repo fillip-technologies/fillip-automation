@@ -59,6 +59,10 @@ log = get_logger("autopilot")
 
 # A generation claim older than this is assumed to belong to a crashed worker.
 _STALE_GENERATING_SECONDS = 900
+# Cap watcher sleeps so a reschedule made from another screen/process is picked
+# up promptly even when global background polling is disabled.
+_SCHEDULE_WATCH_MAX_SLEEP_SECONDS = 30.0
+_STALE_BLOG_PUBLISHING_SECONDS = 900
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _STEP_DEFINITIONS: tuple[tuple[str, str], ...] = (
     ("research", "Researching"),
@@ -226,6 +230,8 @@ class AutopilotService:
         self._active_runs: set[str] = set()
         self._drain_task: asyncio.Task | None = None
         self._drain_requested = False
+        self._schedule_watcher: asyncio.Task | None = None
+        self._schedule_wake = asyncio.Event()
         self._closed = False
 
     # ------------------------------------------------------------------ status
@@ -1080,6 +1086,7 @@ class AutopilotService:
         if target <= moment:
             await self.blog_schedules.process_due(limit=5, now=moment)
         await self.sync_campaigns(now=moment, campaign_id=campaign_id)
+        self._signal_schedule_wake()
         return await self.get_campaign_view(campaign_id, now=moment)
 
     # ------------------------------------------------------------- due workers
@@ -1182,10 +1189,185 @@ class AutopilotService:
             return
         try:
             self._drain_task = asyncio.create_task(self._drain())
+            self.start_schedule_watcher()
         except RuntimeError:
             # No running event loop (for example a synchronous script import).
             self._drain_task = None
             self._drain_requested = False
+
+    def start_schedule_watcher(self) -> None:
+        """Ensure a background wake-up exists for future campaign publication.
+
+        The dedicated scheduler worker remains the primary poller. This watcher
+        is a lightweight fallback so a campaign created/approved while global
+        polling is disabled still publishes at its scheduled time instead of
+        waiting for a manual "process due" call.
+        """
+        if self._closed:
+            return
+        if self._schedule_watcher is not None and not self._schedule_watcher.done():
+            return
+        try:
+            self._schedule_watcher = asyncio.create_task(self._watch_schedules())
+        except RuntimeError:
+            self._schedule_watcher = None
+
+    async def stop_schedule_watcher(self) -> None:
+        task = self._schedule_watcher
+        self._schedule_watcher = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    def _signal_schedule_wake(self) -> None:
+        if (
+            self._schedule_watcher is not None
+            and not self._schedule_watcher.done()
+        ):
+            self._schedule_wake.set()
+
+    async def mark_due_publishing(self, *, now: datetime | None = None) -> int:
+        """Persistently mark campaign posts whose publication is starting.
+
+        Called immediately before the blog scheduler claims due schedules so
+        readers see Scheduled -> Publishing before the CMS request. A later
+        sync reconciles any claimed job that could not be attempted (for
+        example when a batch limit or another worker won the claim).
+        """
+        moment = _as_utc(now)
+        updated = 0
+        campaigns = await self.store.list_campaigns(status="active", limit=500)
+        for campaign in campaigns:
+            for post in campaign.posts:
+                if post.status != "scheduled" or not post.schedule_id:
+                    continue
+                schedule = await self.blog_schedules.store.get_schedule(
+                    post.schedule_id
+                )
+                if (
+                    schedule is None
+                    or schedule.status != "scheduled"
+                    or _as_utc(schedule.scheduled_at) > moment
+                    or (
+                        schedule.next_attempt_at is not None
+                        and _as_utc(schedule.next_attempt_at) > moment
+                    )
+                ):
+                    continue
+                post.status = "publishing"
+                post.updated_at = moment
+                await self.store.update_campaign_post(campaign.id, post)
+                updated += 1
+        return updated
+
+    async def _next_schedule_wake(self, moment: datetime) -> datetime | None:
+        """Return when the watcher next needs to run, or None if idle."""
+        candidates: list[datetime] = []
+        enabled = bool(self.settings.autopilot_enabled)
+        campaigns = await self.store.list_campaigns(status="active", limit=500)
+        for campaign in campaigns:
+            for post in campaign.posts:
+                if post.status in ("pending", "generating"):
+                    if enabled:
+                        candidates.append(moment)
+                    continue
+                if post.status == "draft":
+                    if enabled and (
+                        campaign.mode == "auto_publish"
+                        or post.approved_at is not None
+                    ):
+                        candidates.append(moment)
+                    continue
+                if post.status not in ("scheduled", "publishing"):
+                    continue
+                if not post.schedule_id:
+                    continue
+                schedule = await self.blog_schedules.store.get_schedule(
+                    post.schedule_id
+                )
+                if schedule is None:
+                    continue
+                if schedule.status == "scheduled":
+                    due = _as_utc(schedule.scheduled_at)
+                    if schedule.next_attempt_at is not None:
+                        retry_at = _as_utc(schedule.next_attempt_at)
+                        if retry_at > due:
+                            due = retry_at
+                    candidates.append(due)
+                elif schedule.status == "publishing":
+                    # Wake after the stale-claim threshold so interrupted
+                    # publications are reconciled from CMS state.
+                    candidates.append(
+                        _as_utc(schedule.updated_at)
+                        + timedelta(seconds=_STALE_BLOG_PUBLISHING_SECONDS + 1)
+                    )
+        return min(candidates) if candidates else None
+
+    async def _watch_schedules(self) -> None:
+        batch = max(1, int(self.settings.autopilot_batch_size))
+        try:
+            while not self._closed:
+                self._schedule_wake.clear()
+                if self._drain_task is not None and not self._drain_task.done():
+                    await self._schedule_wake.wait()
+                    continue
+                moment = utcnow()
+                try:
+                    await self.sync_campaigns(now=moment)
+                except Exception:  # noqa: BLE001 - retry on next wake
+                    log.exception("Autopilot watcher could not sync campaigns")
+                    await asyncio.sleep(1.0)
+                    continue
+                next_at = await self._next_schedule_wake(moment)
+                if next_at is None:
+                    # Idle: wait for an in-process signal, but re-scan
+                    # periodically so campaigns created or rescheduled by
+                    # another process are still picked up.
+                    try:
+                        await asyncio.wait_for(
+                            self._schedule_wake.wait(),
+                            timeout=_SCHEDULE_WATCH_MAX_SLEEP_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                delay = max(0.0, (next_at - moment).total_seconds())
+                if delay > 0:
+                    try:
+                        await asyncio.wait_for(
+                            self._schedule_wake.wait(),
+                            timeout=min(
+                                delay, _SCHEDULE_WATCH_MAX_SLEEP_SECONDS
+                            ),
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                processed = 0
+                try:
+                    if self.settings.autopilot_enabled:
+                        result = await self.process_due(limit=batch, now=moment)
+                        processed = result.campaign_posts_processed
+                    await self.mark_due_publishing(now=moment)
+                    await self.blog_schedules.process_due(limit=batch, now=moment)
+                    await self.sync_campaigns(now=moment)
+                except Exception:  # noqa: BLE001 - background work stays alive
+                    log.exception("Autopilot schedule watcher pass failed")
+                    await asyncio.sleep(1.0)
+                    continue
+                if processed <= 0:
+                    # Avoid a tight loop if a due schedule could not be claimed
+                    # or a persistent failure needs a manual retry.
+                    await asyncio.sleep(0.25)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - never crash the host process
+            log.exception("Autopilot schedule watcher stopped unexpectedly")
+        finally:
+            self._schedule_watcher = None
 
     async def _drain(self) -> None:
         batch = max(1, int(self.settings.autopilot_batch_size))
@@ -1208,6 +1390,7 @@ class AutopilotService:
         finally:
             self._drain_task = None
             self._drain_requested = False
+            self._signal_schedule_wake()
 
     async def sync_campaigns(
         self,
@@ -1227,31 +1410,73 @@ class AutopilotService:
             if campaign.status == "cancelled":
                 continue
             for post in campaign.posts:
-                if post.status not in ("scheduled", "paused", "publishing"):
-                    continue
-                if not post.schedule_id:
+                if post.status == "published" or not post.schedule_id:
                     continue
                 schedule = await self.blog_schedules.store.get_schedule(
                     post.schedule_id
                 )
                 if schedule is None:
                     continue
+                changed = False
                 if schedule.status == "published":
-                    # Applies even when paused: the CMS already published it.
+                    # Applies even when paused or failed: the CMS already
+                    # published it, so reflect the real outcome and clear stale
+                    # errors without publishing again.
                     self._apply_published(post, schedule, moment)
-                    await self.store.update_campaign_post(campaign.id, post)
-                    updated += 1
-                elif post.status == "scheduled" and schedule.status == "failed":
-                    post.status = "failed"
-                    post.error = schedule.last_error or "Publication failed."
+                    changed = True
+                elif schedule.status == "publishing":
+                    if post.status in ("scheduled", "publishing", "failed"):
+                        post.status = "publishing"
+                        post.error = schedule.last_error or ""
+                        post.updated_at = moment
+                        changed = True
+                elif schedule.status == "scheduled":
+                    desired_error = schedule.last_error or ""
+                    if post.status in ("publishing", "failed") or (
+                        post.status == "scheduled"
+                        and post.error != desired_error
+                    ):
+                        post.status = "scheduled"
+                        post.error = desired_error
+                        post.updated_at = moment
+                        changed = True
+                elif schedule.status == "failed":
+                    if post.status in ("scheduled", "publishing"):
+                        post.status = "failed"
+                        post.error = schedule.last_error or "Publication failed."
+                        post.updated_at = moment
+                        changed = True
+                    elif (
+                        post.status == "failed"
+                        and post.error != (schedule.last_error or "Publication failed.")
+                    ):
+                        post.error = schedule.last_error or "Publication failed."
+                        post.updated_at = moment
+                        changed = True
+                elif schedule.status == "cancelled":
+                    if post.status in ("scheduled", "publishing"):
+                        post.schedule_id = ""
+                        if campaign.mode == "auto_publish":
+                            post.status = "failed"
+                            post.error = (
+                                "The scheduled publication was cancelled. Retry "
+                                "this post to schedule it again."
+                            )
+                        else:
+                            post.status = "draft"
+                            post.error = ""
+                        post.updated_at = moment
+                        changed = True
+                if (
+                    schedule.status in ("scheduled", "publishing", "failed")
+                    and post.schedule_id
+                    and post.scheduled_at is not None
+                    and _as_utc(post.scheduled_at) != _as_utc(schedule.scheduled_at)
+                ):
+                    post.scheduled_at = schedule.scheduled_at
                     post.updated_at = moment
-                    await self.store.update_campaign_post(campaign.id, post)
-                    updated += 1
-                elif post.status == "scheduled" and schedule.status == "cancelled":
-                    post.status = "draft"
-                    post.schedule_id = ""
-                    post.error = ""
-                    post.updated_at = moment
+                    changed = True
+                if changed:
                     await self.store.update_campaign_post(campaign.id, post)
                     updated += 1
             if campaign.status == "active":
@@ -1320,6 +1545,13 @@ class AutopilotService:
             self._add_warning(latest, warning)
         latest.updated_at = now
 
+        # The CMS may already contain the published result when a failed post
+        # is retried (for example a publish succeeded but the response/state was
+        # lost). Never validate it again as a draft or republish it.
+        if blog.status == "published":
+            await self._schedule_campaign_post(campaign, latest, blog, now=now)
+            return
+
         should_publish = (
             campaign.mode == "auto_publish" or latest.approved_at is not None
         )
@@ -1345,7 +1577,23 @@ class AutopilotService:
         now: datetime,
     ) -> tuple[Blog, ValidationReport]:
         if post.blog_id:
-            blog = await self.blog_service.get_blog(post.blog_id)
+            try:
+                blog = await self.blog_service.get_blog(post.blog_id)
+            except CMSNotFoundError:
+                # The saved draft was removed from the CMS after generation.
+                # Rebuild it from the persisted artifacts without rerunning AI
+                # so retries can recover instead of failing forever.
+                if post.artifacts.article is None or post.artifacts.metadata is None:
+                    raise
+                blog = await self._write_campaign_article(
+                    campaign,
+                    post,
+                    now=now,
+                    draft_idempotency_key=(
+                        f"autopilot:{campaign.id}:{post.id}:"
+                        f"draft:recreate:{post.attempts}"
+                    ),
+                )
         else:
             blog = await self._write_campaign_article(campaign, post, now=now)
         prepared = BlogInput.model_validate(blog.model_dump())
@@ -1365,6 +1613,7 @@ class AutopilotService:
         post: AutopilotCampaignPost,
         *,
         now: datetime,
+        draft_idempotency_key: str = "",
     ) -> Blog:
         language = campaign.language or self._default_language()
         category = campaign.category or self._default_category()
@@ -1441,7 +1690,10 @@ class AutopilotService:
         )
         blog = await self.blog_service.save_draft(
             blog_input,
-            idempotency_key=f"autopilot:{campaign.id}:{post.id}:draft",
+            idempotency_key=(
+                draft_idempotency_key
+                or f"autopilot:{campaign.id}:{post.id}:draft"
+            ),
         )
         post.blog_id = blog.id
         post.title = blog.title
@@ -1496,13 +1748,31 @@ class AutopilotService:
                 ),
                 None,
             )
+        if schedule is not None and schedule.blog_id != post.blog_id:
+            # The draft was recreated with a new CMS identifier; the old
+            # schedule can never publish it, so retire it and create a fresh
+            # schedule for the recovered draft.
+            try:
+                await self.blog_schedules.cancel_schedule(
+                    schedule_id=schedule.id
+                )
+            except FillipError:
+                log.warning(
+                    "Could not retire stale schedule %s for recreated blog %s",
+                    schedule.id,
+                    post.blog_id,
+                )
+            schedule = None
         if schedule is not None and schedule.status == "published":
             self._apply_published(post, schedule, moment)
             await self.store.update_campaign_post(campaign.id, post)
             return
         if schedule is not None and schedule.status == "failed":
             schedule = await self.blog_schedules.reschedule_schedule(
-                schedule.id, target, timezone_name=campaign.timezone
+                schedule.id,
+                target,
+                timezone_name=campaign.timezone,
+                now=moment,
             )
         elif schedule is not None and schedule.status == "scheduled":
             pass
@@ -1519,9 +1789,16 @@ class AutopilotService:
                 timezone_name=campaign.timezone,
                 idempotency_key=key,
             )
+            if schedule.status == "published":
+                self._apply_published(post, schedule, moment)
+                await self.store.update_campaign_post(campaign.id, post)
+                return
             if schedule.status == "failed":
                 schedule = await self.blog_schedules.reschedule_schedule(
-                    schedule.id, target, timezone_name=campaign.timezone
+                    schedule.id,
+                    target,
+                    timezone_name=campaign.timezone,
+                    now=moment,
                 )
             elif schedule.status == "cancelled":
                 schedule = await self.blog_schedules.schedule_blog(
@@ -1530,10 +1807,14 @@ class AutopilotService:
                     timezone_name=campaign.timezone,
                     idempotency_key=f"{key}:{uuid.uuid4().hex[:8]}",
                 )
-        post.status = "scheduled"
+                if schedule.status == "published":
+                    self._apply_published(post, schedule, moment)
+                    await self.store.update_campaign_post(campaign.id, post)
+                    return
+        post.status = "publishing" if schedule.status == "publishing" else "scheduled"
         post.schedule_id = schedule.id
         post.scheduled_at = schedule.scheduled_at
-        post.error = ""
+        post.error = schedule.last_error or ""
         post.updated_at = moment
         await self.store.update_campaign_post(campaign.id, post)
 
@@ -1722,9 +2003,14 @@ class AutopilotService:
     ) -> AutopilotCampaignView:
         totals = AutopilotCampaignTotals(total=len(campaign.posts))
         for post in campaign.posts:
-            if post.blog_id or post.status in ("draft", "scheduled", "published"):
+            if post.blog_id or post.status in (
+                "draft",
+                "scheduled",
+                "publishing",
+                "published",
+            ):
                 totals.generated += 1
-            if post.status == "scheduled":
+            if post.status in ("scheduled", "publishing"):
                 totals.scheduled += 1
             elif post.status == "published":
                 totals.published += 1
@@ -1741,7 +2027,7 @@ class AutopilotService:
             for post in campaign.posts
             if post.scheduled_at is not None
             and (
-                post.status in ("pending", "scheduled")
+                post.status in ("pending", "scheduled", "publishing")
                 or (
                     post.status == "draft"
                     and (
@@ -1806,9 +2092,12 @@ class AutopilotService:
         tasks = list(self._run_tasks.values())
         if self._drain_task is not None:
             tasks.append(self._drain_task)
+        if self._schedule_watcher is not None:
+            tasks.append(self._schedule_watcher)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._run_tasks.clear()
         self._drain_task = None
+        self._schedule_watcher = None

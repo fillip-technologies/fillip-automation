@@ -482,29 +482,77 @@ class AutomationService:
     async def process_due(
         self, limit: int = 25, *, now: datetime | None = None
     ) -> ProcessDueResult:
-        result = await self.process_due_posts(limit=limit)
-        result.automations_run = await self.process_due_automations()
+        result = ProcessDueResult()
+
+        async def run_stage(stage: str, operation):
+            # A failure in one queue must never prevent unrelated due work
+            # (especially scheduled blogs) from running in this poll cycle.
+            try:
+                return await operation()
+            except Exception as exc:  # noqa: BLE001 - isolate independent stages
+                log.exception(
+                    "Automation stage '%s' failed: %s", stage, type(exc).__name__
+                )
+                result.messages.append(
+                    f"{stage} stage failed: {type(exc).__name__}: {exc}"
+                )
+                return None
+
+        posts_result = await run_stage(
+            "social_posts", lambda: self.process_due_posts(limit=limit)
+        )
+        if posts_result is not None:
+            result.published += posts_result.published
+            result.failed += posts_result.failed
+            result.retried += posts_result.retried
+            result.post_ids.extend(posts_result.post_ids)
+            result.messages.extend(posts_result.messages)
+
+        automations_run = await run_stage(
+            "automations", self.process_due_automations
+        )
+        if automations_run is not None:
+            result.automations_run = automations_run
+
         if self.autopilot is not None:
-            autopilot_result = await self.autopilot.process_due(limit=limit, now=now)
-            result.autopilot_generated += autopilot_result.posts_generated
-            result.autopilot_scheduled += autopilot_result.posts_scheduled
-            result.autopilot_failed += autopilot_result.posts_failed
-            result.messages.extend(autopilot_result.messages)
-        if self.blog_schedules is not None:
-            blog_result = await self.blog_schedules.process_due(
-                limit=limit, now=now
+            autopilot_result = await run_stage(
+                "autopilot",
+                lambda: self.autopilot.process_due(limit=limit, now=now),
             )
-            result.published += blog_result.published
-            result.failed += blog_result.failed
-            result.retried += blog_result.retried
-            result.blogs_published = blog_result.published
-            result.blogs_failed = blog_result.failed
-            result.blogs_retried = blog_result.retried
-            result.schedule_ids.extend(blog_result.schedule_ids)
-            result.blog_ids.extend(blog_result.blog_ids)
-            result.messages.extend(blog_result.messages)
+            if autopilot_result is not None:
+                result.autopilot_generated += autopilot_result.posts_generated
+                result.autopilot_scheduled += autopilot_result.posts_scheduled
+                result.autopilot_failed += autopilot_result.posts_failed
+                result.messages.extend(autopilot_result.messages)
+
+        if self.autopilot is not None and hasattr(
+            self.autopilot, "mark_due_publishing"
+        ):
+            await run_stage(
+                "autopilot_due",
+                lambda: self.autopilot.mark_due_publishing(now=now),
+            )
+
+        if self.blog_schedules is not None:
+            blog_result = await run_stage(
+                "blog_schedules",
+                lambda: self.blog_schedules.process_due(limit=limit, now=now),
+            )
+            if blog_result is not None:
+                result.published += blog_result.published
+                result.failed += blog_result.failed
+                result.retried += blog_result.retried
+                result.blogs_published = blog_result.published
+                result.blogs_failed = blog_result.failed
+                result.blogs_retried = blog_result.retried
+                result.schedule_ids.extend(blog_result.schedule_ids)
+                result.blog_ids.extend(blog_result.blog_ids)
+                result.messages.extend(blog_result.messages)
+
         if self.autopilot is not None:
-            await self.autopilot.sync_campaigns(now=now)
+            await run_stage(
+                "autopilot_sync", lambda: self.autopilot.sync_campaigns(now=now)
+            )
         return result
 
     # ---------------------------------------------------------------- poll loop
@@ -518,7 +566,14 @@ class AutomationService:
                 "the dedicated scheduler worker or on-demand requests."
             )
             return
-        if interval <= 0 or (self._poll_task and not self._poll_task.done()):
+        if interval <= 0:
+            # No global poll loop is configured in this process. Autopilot still
+            # needs a wake-up at its scheduled slots, so let it watch its own
+            # persisted campaigns without starting the full automation poller.
+            if self.autopilot is not None:
+                self.autopilot.start_schedule_watcher()
+            return
+        if self._poll_task and not self._poll_task.done():
             return
 
         async def loop() -> None:
@@ -540,3 +595,5 @@ class AutomationService:
             except asyncio.CancelledError:
                 pass
         self._poll_task = None
+        if self.autopilot is not None:
+            await self.autopilot.stop_schedule_watcher()

@@ -299,6 +299,46 @@ def test_schedule_future_blog_stays_draft_then_publishes_when_due(
     asyncio.run(scenario())
 
 
+def test_failing_other_scheduler_stages_do_not_block_due_blog(
+    runtime: Runtime,
+) -> None:
+    async def scenario() -> None:
+        blog_id, schedule_id = await _scheduled_draft(
+            runtime, scheduled_at=utcnow() - timedelta(seconds=5)
+        )
+
+        async def failing_posts(*args, **kwargs):
+            raise RuntimeError("social store unavailable")
+
+        async def failing_autopilot(*args, **kwargs):
+            raise RuntimeError("autopilot worker failed")
+
+        runtime.automation_service.process_due_posts = failing_posts  # type: ignore[method-assign]
+        runtime.autopilot_service.process_due = failing_autopilot  # type: ignore[method-assign]
+
+        result = await runtime.automation_service.process_due()
+        assert result.blogs_published == 1
+        assert result.blog_ids == [blog_id]
+        assert any("social_posts stage failed" in message for message in result.messages)
+        assert any("autopilot stage failed" in message for message in result.messages)
+        stored = await runtime.blog_schedule_store.get_schedule(schedule_id)
+        assert stored is not None
+        assert stored.status == "published"
+        assert stored.attempts == 1
+        assert (await runtime.blog_service.get_blog(blog_id)).status == "published"
+
+        again = await runtime.automation_service.process_due(
+            now=utcnow() + timedelta(hours=1)
+        )
+        assert again.blogs_published == 0
+        unchanged = await runtime.blog_schedule_store.get_schedule(schedule_id)
+        assert unchanged is not None
+        assert unchanged.status == "published"
+        assert unchanged.attempts == 1
+
+    asyncio.run(scenario())
+
+
 def test_schedule_list_cancel_idempotency_and_reschedule(runtime: Runtime) -> None:
     async def scenario() -> None:
         blog = await runtime.blog_service.save_draft(_valid_blog_input())
